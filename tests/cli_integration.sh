@@ -6691,9 +6691,21 @@ fi
 # very same machine. These cases pin the distinction between "read it, found
 # nothing" and "could not read it".
 
+# setpriv runs the binary as nobody, so when the checkout sits under a path
+# nobody cannot traverse (e.g. a 0700/2770 home) `./hlse_core` fails to exec
+# at all and the empty output fails every assertion for the wrong reason.
+# Stage a copy in a world-traversable directory and invoke that instead.
+HLSE_STAGE=""
+if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
+    HLSE_STAGE="$(mktemp -d)"
+    chmod 755 "$HLSE_STAGE"
+    cp ./hlse_core "$HLSE_STAGE/hlse_core"
+    chmod 755 "$HLSE_STAGE/hlse_core"
+fi
+
 if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
     P127_OUT="$(setpriv --reuid=65534 --regid=65534 --clear-groups \
-                ./hlse_core audit 2>&1 || true)"
+                "$HLSE_STAGE/hlse_core" audit 2>&1 || true)"
 
     # The false PASS must be gone whenever /etc/sudoers is unreadable.
     # Readability has to be probed AS THE UNPRIVILEGED USER: testing it from
@@ -6706,7 +6718,7 @@ if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
         # plain-text path dropped all findings, so grepping plain output for
         # it would pass vacuously both before and after the fix.
         P127_JSON="$(setpriv --reuid=65534 --regid=65534 --clear-groups \
-                     ./hlse_core --json audit 2>/dev/null || true)"
+                     "$HLSE_STAGE/hlse_core" --json audit 2>/dev/null || true)"
 
         echo "$P127_JSON" | grep -q "A7: No NOPASSWD entries found" \
             && rc=1 || rc=0
@@ -6802,17 +6814,17 @@ if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
     chmod 000 "$P128"
 
     setpriv --reuid=65534 --regid=65534 --clear-groups \
-        ./hlse_core protect "$P128" 2>&1 | grep -q "NOT scanned" && rc=0 || rc=1
+        "$HLSE_STAGE/hlse_core" protect "$P128" 2>&1 | grep -q "NOT scanned" && rc=0 || rc=1
     check "p128: protect says an unopenable target was not scanned" "0" "$rc"
 
     setpriv --reuid=65534 --regid=65534 --clear-groups \
-        ./hlse_core --json protect "$P128" 2>/dev/null \
+        "$HLSE_STAGE/hlse_core" --json protect "$P128" 2>/dev/null \
         | grep -q '"target_scanned":false' && rc=0 || rc=1
     check "p128: protect JSON reports target_scanned=false" "0" "$rc"
 
     # An existing-but-unreadable file: name-only, and it must say so.
     setpriv --reuid=65534 --regid=65534 --clear-groups \
-        ./hlse_core file /etc/shadow 2>&1 | grep -q "contents NOT inspected" \
+        "$HLSE_STAGE/hlse_core" file /etc/shadow 2>&1 | grep -q "contents NOT inspected" \
         && rc=0 || rc=1
     check "p128: file discloses an unreadable file was not inspected" "0" "$rc"
 
@@ -6900,7 +6912,7 @@ if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
     chmod 000 "$P130_DIR"
 
     P130_OUT="$(setpriv --reuid=65534 --regid=65534 --clear-groups \
-                ./hlse_core protect "$P130_DIR" 2>&1 || true)"
+                "$HLSE_STAGE/hlse_core" protect "$P130_DIR" 2>&1 || true)"
 
     echo "$P130_OUT" | grep -q "Not checked: ransomware indicators" && rc=0 || rc=1
     check "p130: locked dir reports the ransomware module as unchecked" "0" "$rc"
@@ -6913,7 +6925,7 @@ if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
     check "p130: the duplicated target-unreadable sentence is gone" "0" "$rc"
 
     setpriv --reuid=65534 --regid=65534 --clear-groups \
-        ./hlse_core --json protect "$P130_DIR" 2>/dev/null \
+        "$HLSE_STAGE/hlse_core" --json protect "$P130_DIR" 2>/dev/null \
         | grep -q '"ransomware"' && rc=0 || rc=1
     check "p130: protect JSON names ransomware in modules_unchecked" "0" "$rc"
 
@@ -6937,13 +6949,13 @@ if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
     chmod 755 "$P131" "$P131/open"
 
     P131_OUT="$(setpriv --reuid=65534 --regid=65534 --clear-groups \
-                ./hlse_core scan "$P131" 2>&1 || true)"
+                "$HLSE_STAGE/hlse_core" scan "$P131" 2>&1 || true)"
 
     echo "$P131_OUT" | grep -q "could not be read and was skipped" && rc=0 || rc=1
     check "p131: scan discloses a directory it could not read" "0" "$rc"
 
     setpriv --reuid=65534 --regid=65534 --clear-groups \
-        ./hlse_core --json scan "$P131" 2>/dev/null \
+        "$HLSE_STAGE/hlse_core" --json scan "$P131" 2>/dev/null \
         | grep -q '"dirs_unreadable":1' && rc=0 || rc=1
     check "p131: scan JSON reports dirs_unreadable" "0" "$rc"
 
@@ -6951,6 +6963,8 @@ if command -v setpriv >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
 else
     echo "  NOTE: setpriv unavailable or not root — p131 SKIPPED."
 fi
+
+[ -z "$HLSE_STAGE" ] || rm -rf "$HLSE_STAGE"
 
 # A fully readable tree must be unchanged: no warning, no JSON key.
 P131B="$(mktemp -d)"
