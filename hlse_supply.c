@@ -725,6 +725,69 @@ hlse_check_paste(const char *text) {
     return v;
 }
 
+/* Parse the first IPv6 hextet without trusting textual prefixes. This keeps
+ * lookalikes such as "fc00x" out of the private-range classification while
+ * accepting either hexadecimal case. Returns 1 when a nonempty hextet is
+ * followed by ':', and stores its value in *hextet. */
+static int
+ipv6_first_hextet(const char *ip, unsigned int *hextet) {
+    unsigned int value = 0;
+    int digits = 0;
+
+    while (digits < 4) {
+        unsigned char c = (unsigned char)ip[digits];
+        unsigned int nibble;
+
+        if (c >= '0' && c <= '9')
+            nibble = (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            nibble = (unsigned int)(c - 'a') + 10U;
+        else if (c >= 'A' && c <= 'F')
+            nibble = (unsigned int)(c - 'A') + 10U;
+        else
+            break;
+
+        value = value * 16U + nibble;
+        digits++;
+    }
+
+    if (digits == 0 || ip[digits] != ':') return 0;
+    *hextet = value;
+    return 1;
+}
+
+/* IPv6 unique-local (fc00::/7, which includes fd00::/8) and link-local
+ * (fe80::/10) resolvers are the IPv6 counterparts of the RFC-1918 forwarders
+ * N3 already recognizes: non-global space normally owned by the local host,
+ * router, or VPN rather than by public Internet infrastructure. */
+static int
+is_ipv6_local_resolver(const char *ip) {
+    unsigned int first;
+
+    if (!ipv6_first_hextet(ip, &first)) return 0;
+    return (first >= 0xfc00U && first <= 0xfdffU) ||
+           (first >= 0xfe80U && first <= 0xfebfU);
+}
+
+/* CGNAT/shared ISP space is 100.64.0.0/10: the second octet is 64..127.
+ * Parse that octet instead of matching a broad "100." prefix, which would
+ * also swallow ordinary public addresses such as 100.200.0.1. */
+static int
+is_ipv4_cgnat(const char *ip) {
+    const char *p;
+    int octet = 0;
+    int digits = 0;
+
+    if (strncmp(ip, "100.", 4) != 0) return 0;
+    p = ip + 4;
+    while (digits < 3 && *p >= '0' && *p <= '9') {
+        octet = octet * 10 + (*p - '0');
+        p++;
+        digits++;
+    }
+    return digits > 0 && *p == '.' && octet >= 64 && octet <= 127;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════
  * S3: Network Safety Check (ARP / DNS / Gateway integrity)
  *
@@ -874,10 +937,14 @@ hlse_check_network(void) {
                 char ip[64];
                 if (sscanf(line, "nameserver %63s", ip) == 1) {
                     ns_count++;
-                    /* Known safe DNS: major public resolvers + RFC-1918 +
-                     * 127.0.0.53 (systemd-resolved), 149.112 (Quad9),
-                     * 208.67 (OpenDNS), 64.6 (Verisign), 185.228 (CleanBrowsing),
-                     * 94.140 (AdGuard), 156.154 (Neustar/UltraDNS)             */
+                    /* Known safe DNS: major public resolvers + RFC-1918 and
+                     * the parallel non-global local ranges + 127.0.0.53
+                     * (systemd-resolved), 149.112 (Quad9), 208.67 (OpenDNS),
+                     * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
+                     * (AdGuard), 156.154 (Neustar/UltraDNS). "Known" here only
+                     * suppresses the unfamiliar-resolver heuristic for space
+                     * that cannot be public Internet infrastructure; it does
+                     * not make the resolver's answers trusted.                */
                     int is_known = (
                         strcmp(ip, "1.1.1.1") == 0 ||
                         strcmp(ip, "1.0.0.1") == 0 ||
@@ -905,6 +972,9 @@ hlse_check_network(void) {
                         strcmp(ip, "2001:4860:4860::8844") == 0 ||
                         strcmp(ip, "2620:fe::fe") == 0 ||          /* Quad9 IPv6 */
                         strcmp(ip, "2620:fe::9") == 0 ||
+                        is_ipv6_local_resolver(ip) ||
+                        is_ipv4_cgnat(ip) ||
+                        strncmp(ip, "169.254.", 8) == 0 ||
                         strncmp(ip, "10.", 3) == 0 ||
                         strncmp(ip, "192.168.", 8) == 0 ||
                         (strncmp(ip, "172.", 4) == 0 &&

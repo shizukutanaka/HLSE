@@ -7085,6 +7085,35 @@ for msg in '定期預金は元本保証です。詳しくは窓口へ' \
     check "p136: benign not flagged: $msg" "0" "$rc"
 done
 
+# ─── p137: N3 private-space resolver parity ─────────────────────────────
+# RFC-1918 resolvers are already classified as known local forwarders, but
+# the equivalent IPv6 ULA/link-local, IPv4 CGNAT, and IPv4 link-local ranges
+# were not — so a VM whose only resolver is fd00::/8 scored +20. resolv.conf
+# is an absolute-path read, so run inside a user+mount namespace with a fake
+# file bound over /etc/resolv.conf. cmp proves the precondition instead of
+# inferring it from the tool's own output.
+if unshare -rm true >/dev/null 2>&1; then
+    P137_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver fd00::1' \
+        'nameserver 100.64.0.1' \
+        'nameserver fe80::1' \
+        'nameserver 169.254.1.1' > "$P137_RESOLV"
+    P137_OUT="$(P137_RESOLV="$P137_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P137_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P137_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network' 2>&1 || true)"
+    echo "$P137_OUT" | grep -q "N3: Unfamiliar DNS resolver" && rc=1 || rc=0
+    check "p137: private/link-local/CGNAT resolvers are not unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver 203.0.113.1' > "$P137_RESOLV"
+    P137_OUT="$(P137_RESOLV="$P137_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P137_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P137_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network' 2>&1 || true)"
+    echo "$P137_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 203.0.113.1" && rc=0 || rc=1
+    check "p137: unknown public-shaped resolver remains unfamiliar" "0" "$rc"
+    rm -f "$P137_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p137 resolver-parity SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""
