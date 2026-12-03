@@ -7098,17 +7098,25 @@ if unshare -rm true >/dev/null 2>&1; then
         'nameserver fd00::1' \
         'nameserver 100.64.0.1' \
         'nameserver fe80::1' \
-        'nameserver 169.254.1.1' > "$P137_RESOLV"
+        'nameserver 169.254.1.1' \
+        'nameserver 198.19.0.1' \
+        'nameserver 198.18.0.1' > "$P137_RESOLV"
     P137_OUT="$(P137_RESOLV="$P137_RESOLV" unshare -rm sh -c \
         'mount --bind "$P137_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P137_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network' 2>&1 || true)"
     echo "$P137_OUT" | grep -q "N3: Unfamiliar DNS resolver" && rc=1 || rc=0
-    check "p137: private/link-local/CGNAT resolvers are not unfamiliar" "0" "$rc"
+    check "p137: private/link-local/CGNAT/benchmark resolvers are not unfamiliar" "0" "$rc"
 
     printf '%s\n' 'nameserver 203.0.113.1' > "$P137_RESOLV"
     P137_OUT="$(P137_RESOLV="$P137_RESOLV" unshare -rm sh -c \
         'mount --bind "$P137_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P137_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network' 2>&1 || true)"
     echo "$P137_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 203.0.113.1" && rc=0 || rc=1
     check "p137: unknown public-shaped resolver remains unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver 198.20.0.1' > "$P137_RESOLV"
+    P137_OUT="$(P137_RESOLV="$P137_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P137_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P137_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network' 2>&1 || true)"
+    echo "$P137_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 198.20.0.1" && rc=0 || rc=1
+    check "p137: resolver outside 198.18.0.0/15 remains unfamiliar" "0" "$rc"
     rm -f "$P137_RESOLV"
 else
     echo "  NOTE: unshare unavailable — p137 resolver-parity SKIPPED."

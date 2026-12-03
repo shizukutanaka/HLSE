@@ -788,6 +788,26 @@ is_ipv4_cgnat(const char *ip) {
     return digits > 0 && *p == '.' && octet >= 64 && octet <= 127;
 }
 
+/* RFC 2544 benchmark-test space is 198.18.0.0/15: the second octet is
+ * 18..19. It is reserved for device benchmarking and cannot be public
+ * Internet infrastructure. Parse the octet numerically so a broad "198."
+ * prefix does not swallow ordinary public addresses outside the range. */
+static int
+is_ipv4_benchmark(const char *ip) {
+    const char *p;
+    int octet = 0;
+    int digits = 0;
+
+    if (strncmp(ip, "198.", 4) != 0) return 0;
+    p = ip + 4;
+    while (digits < 3 && *p >= '0' && *p <= '9') {
+        octet = octet * 10 + (*p - '0');
+        p++;
+        digits++;
+    }
+    return digits > 0 && *p == '.' && octet >= 18 && octet <= 19;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════
  * S3: Network Safety Check (ARP / DNS / Gateway integrity)
  *
@@ -974,6 +994,7 @@ hlse_check_network(void) {
                         strcmp(ip, "2620:fe::9") == 0 ||
                         is_ipv6_local_resolver(ip) ||
                         is_ipv4_cgnat(ip) ||
+                        is_ipv4_benchmark(ip) ||
                         strncmp(ip, "169.254.", 8) == 0 ||
                         strncmp(ip, "10.", 3) == 0 ||
                         strncmp(ip, "192.168.", 8) == 0 ||
