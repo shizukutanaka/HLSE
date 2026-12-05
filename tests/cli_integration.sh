@@ -7122,6 +7122,34 @@ else
     echo "  NOTE: unshare unavailable — p137 resolver-parity SKIPPED."
 fi
 
+# ─── p138: N3 loopback-range resolver coverage ──────────────────────────
+# Loopback is host-local non-global space, so every resolver in 127.0.0.0/8
+# receives the same treatment as the former exact 127.0.0.1/127.0.0.53 entries.
+# The first address outside the range must remain unfamiliar.
+if unshare -rm true >/dev/null 2>&1; then
+    P138_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver 127.0.0.2' \
+        'nameserver 127.255.0.1' > "$P138_RESOLV"
+    P138_OUT="$(P138_RESOLV="$P138_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P138_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P138_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P138_RC=0 || P138_RC=$?
+    if [ "$P138_RC" -eq 0 ] && ! echo "$P138_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 127.0.0.2 "; then rc=0; else rc=1; fi
+    check "p138: loopback resolver 127.0.0.2 is not unfamiliar" "0" "$rc"
+    if [ "$P138_RC" -eq 0 ] && ! echo "$P138_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 127.255.0.1 "; then rc=0; else rc=1; fi
+    check "p138: loopback resolver 127.255.0.1 is not unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver 128.0.0.1' > "$P138_RESOLV"
+    P138_OUT="$(P138_RESOLV="$P138_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P138_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P138_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P138_RC=0 || P138_RC=$?
+    if [ "$P138_RC" -eq 0 ] && echo "$P138_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 128.0.0.1 "; then rc=0; else rc=1; fi
+    check "p138: resolver outside 127.0.0.0/8 remains unfamiliar" "0" "$rc"
+    rm -f "$P138_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p138 loopback-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""
