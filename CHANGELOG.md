@@ -5,6 +5,15 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`network` N3: legacy site-local IPv6 resolvers (fec0::/10) were flagged
+  unfamiliar.** The IPv6 local-resolver classification covered unique-local
+  fc00::/7 and link-local fe80::/10, but not the deprecated site-local range
+  fec0::/10 (RFC 3879), so a host whose only resolver is e.g. fec0::1 scored
+  N3 +20 although site-local is non-global space exactly like ULA. fec0::/10
+  is deprecated, not reallocated, so it receives the same known-local
+  treatment as the loopback range did in PR #15. The two /10s are contiguous,
+  so the numeric check now covers the first hextet 0xfe80..0xfeff exactly;
+  0xff00 and above remain unfamiliar. +3 cases (p139).
 - **The `--json audit has hardening_index` CLI check rejected the `partial`
   band the specification mandates.** `docs/SPECIFICATION.md` defines the
   audit hardening band as `partial` whenever `checks_skipped > 0`, and the
