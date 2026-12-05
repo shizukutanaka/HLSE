@@ -769,6 +769,24 @@ is_ipv6_local_resolver(const char *ip) {
            (first >= 0xfe80U && first <= 0xfebfU);
 }
 
+/* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
+ * cannot be public Internet infrastructure; 127.0.0.53 is the usual
+ * systemd-resolved stub. Parse the first octet numerically and require the
+ * dotted separator so only the /8 is covered. */
+static int
+is_ipv4_loopback(const char *ip) {
+    const char *p = ip;
+    int octet = 0;
+    int digits = 0;
+
+    while (digits < 3 && *p >= '0' && *p <= '9') {
+        octet = octet * 10 + (*p - '0');
+        p++;
+        digits++;
+    }
+    return digits > 0 && *p == '.' && octet == 127;
+}
+
 /* CGNAT/shared ISP space is 100.64.0.0/10: the second octet is 64..127.
  * Parse that octet instead of matching a broad "100." prefix, which would
  * also swallow ordinary public addresses such as 100.200.0.1. */
@@ -958,8 +976,8 @@ hlse_check_network(void) {
                 if (sscanf(line, "nameserver %63s", ip) == 1) {
                     ns_count++;
                     /* Known safe DNS: major public resolvers + RFC-1918 and
-                     * the parallel non-global local ranges + 127.0.0.53
-                     * (systemd-resolved), 149.112 (Quad9), 208.67 (OpenDNS),
+                     * the parallel non-global local ranges (including IPv4
+                     * loopback), 149.112 (Quad9), 208.67 (OpenDNS),
                      * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
                      * (AdGuard), 156.154 (Neustar/UltraDNS). "Known" here only
                      * suppresses the unfamiliar-resolver heuristic for space
@@ -983,8 +1001,6 @@ hlse_check_network(void) {
                         strcmp(ip, "94.140.14.15") == 0 ||
                         strcmp(ip, "156.154.70.1") == 0 ||  /* Neustar/UltraDNS */
                         strcmp(ip, "156.154.71.1") == 0 ||
-                        strcmp(ip, "127.0.0.1") == 0 ||
-                        strcmp(ip, "127.0.0.53") == 0 ||
                         strcmp(ip, "::1") == 0 ||
                         strcmp(ip, "2606:4700:4700::1111") == 0 || /* CF IPv6 */
                         strcmp(ip, "2606:4700:4700::1001") == 0 ||
@@ -993,6 +1009,7 @@ hlse_check_network(void) {
                         strcmp(ip, "2620:fe::fe") == 0 ||          /* Quad9 IPv6 */
                         strcmp(ip, "2620:fe::9") == 0 ||
                         is_ipv6_local_resolver(ip) ||
+                        is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||
                         is_ipv4_benchmark(ip) ||
                         strncmp(ip, "169.254.", 8) == 0 ||
