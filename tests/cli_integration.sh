@@ -7150,6 +7150,35 @@ else
     echo "  NOTE: unshare unavailable — p138 loopback-resolver SKIPPED."
 fi
 
+# ─── p139: N3 site-local (fec0::/10) resolver coverage ──────────────────
+# Deprecated site-local fec0::/10 is non-global space like the ULA and
+# link-local ranges N3 already knows, so a legacy site-local resolver must
+# not be unfamiliar. Boundary: 0xfebf stays link-local-known as before,
+# 0xfec0..0xfeff become known, 0xff00 and above remain unfamiliar.
+if unshare -rm true >/dev/null 2>&1; then
+    P139_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver fec0::1' \
+        'nameserver feff::ffff' > "$P139_RESOLV"
+    P139_OUT="$(P139_RESOLV="$P139_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P139_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P139_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P139_RC=0 || P139_RC=$?
+    if [ "$P139_RC" -eq 0 ] && ! echo "$P139_OUT" | grep -qF "N3: Unfamiliar DNS resolver: fec0::1 "; then rc=0; else rc=1; fi
+    check "p139: site-local resolver fec0::1 is not unfamiliar" "0" "$rc"
+    if [ "$P139_RC" -eq 0 ] && ! echo "$P139_OUT" | grep -qF "N3: Unfamiliar DNS resolver: feff::ffff "; then rc=0; else rc=1; fi
+    check "p139: site-local resolver feff::ffff is not unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver ff00::1' > "$P139_RESOLV"
+    P139_OUT="$(P139_RESOLV="$P139_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P139_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P139_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P139_RC=0 || P139_RC=$?
+    if [ "$P139_RC" -eq 0 ] && echo "$P139_OUT" | grep -qF "N3: Unfamiliar DNS resolver: ff00::1 "; then rc=0; else rc=1; fi
+    check "p139: resolver outside fec0::/10 (ff00::1) remains unfamiliar" "0" "$rc"
+    rm -f "$P139_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p139 site-local-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""

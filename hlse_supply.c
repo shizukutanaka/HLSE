@@ -756,17 +756,21 @@ ipv6_first_hextet(const char *ip, unsigned int *hextet) {
     return 1;
 }
 
-/* IPv6 unique-local (fc00::/7, which includes fd00::/8) and link-local
- * (fe80::/10) resolvers are the IPv6 counterparts of the RFC-1918 forwarders
- * N3 already recognizes: non-global space normally owned by the local host,
- * router, or VPN rather than by public Internet infrastructure. */
+/* IPv6 unique-local (fc00::/7, which includes fd00::/8), link-local
+ * (fe80::/10), and the deprecated site-local (fec0::/10, RFC 3879) resolvers
+ * are the IPv6 counterparts of the RFC-1918 forwarders N3 already recognizes:
+ * non-global space normally owned by the local host, router, or VPN rather
+ * than by public Internet infrastructure. fec0::/10 is deprecated, not
+ * reallocated: it remains non-global space, so a legacy site-local resolver
+ * is no more public infrastructure than a ULA one. The two /10s are
+ * contiguous, so 0xfe80..0xfeff is exact — 0xff00 and above stay out. */
 static int
 is_ipv6_local_resolver(const char *ip) {
     unsigned int first;
 
     if (!ipv6_first_hextet(ip, &first)) return 0;
     return (first >= 0xfc00U && first <= 0xfdffU) ||
-           (first >= 0xfe80U && first <= 0xfebfU);
+           (first >= 0xfe80U && first <= 0xfeffU);
 }
 
 /* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
