@@ -756,6 +756,41 @@ ipv6_first_hextet(const char *ip, unsigned int *hextet) {
     return 1;
 }
 
+/* Parse the second IPv6 hextet with the same rules as the first: nonempty,
+ * hexadecimal in either case, at most four digits, and terminated by ':'.
+ * The first parse guarantees that a separator exists, so strchr cannot fail. */
+static int
+ipv6_second_hextet(const char *ip, unsigned int *hextet) {
+    unsigned int first;
+    const char *p;
+    unsigned int value = 0;
+    int digits = 0;
+
+    if (!ipv6_first_hextet(ip, &first)) return 0;
+    p = strchr(ip, ':') + 1;
+
+    while (digits < 4) {
+        unsigned char c = (unsigned char)p[digits];
+        unsigned int nibble;
+
+        if (c >= '0' && c <= '9')
+            nibble = (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            nibble = (unsigned int)(c - 'a') + 10U;
+        else if (c >= 'A' && c <= 'F')
+            nibble = (unsigned int)(c - 'A') + 10U;
+        else
+            break;
+
+        value = value * 16U + nibble;
+        digits++;
+    }
+
+    if (digits == 0 || p[digits] != ':') return 0;
+    *hextet = value;
+    return 1;
+}
+
 /* IPv6 unique-local (fc00::/7, which includes fd00::/8), link-local
  * (fe80::/10), and the deprecated site-local (fec0::/10, RFC 3879) resolvers
  * are the IPv6 counterparts of the RFC-1918 forwarders N3 already recognizes:
@@ -771,6 +806,20 @@ is_ipv6_local_resolver(const char *ip) {
     if (!ipv6_first_hextet(ip, &first)) return 0;
     return (first >= 0xfc00U && first <= 0xfdffU) ||
            (first >= 0xfe80U && first <= 0xfeffU);
+}
+
+/* ORCHIDv2 space is 2001:20::/28 (RFC 7343): cryptographic identifiers, not
+ * locators, so it cannot be public Internet infrastructure. The first hextet
+ * is exactly 0x2001 and the second is 0x0020..0x002f. Parse both numerically
+ * so textual lookalikes and malformed partial hextets stay outside. */
+static int
+is_ipv6_orchidv2_resolver(const char *ip) {
+    unsigned int first;
+    unsigned int second;
+
+    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
+    if (!ipv6_second_hextet(ip, &second)) return 0;
+    return second >= 0x0020U && second <= 0x002fU;
 }
 
 /* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
@@ -983,7 +1032,8 @@ hlse_check_network(void) {
                      * the parallel non-global local ranges (including IPv4
                      * loopback), 149.112 (Quad9), 208.67 (OpenDNS),
                      * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
-                     * (AdGuard), 156.154 (Neustar/UltraDNS). "Known" here only
+                     * (AdGuard), 156.154 (Neustar/UltraDNS), and ORCHIDv2
+                     * cryptographic-identifier space. "Known" here only
                      * suppresses the unfamiliar-resolver heuristic for space
                      * that cannot be public Internet infrastructure; it does
                      * not make the resolver's answers trusted.                */
@@ -1013,6 +1063,7 @@ hlse_check_network(void) {
                         strcmp(ip, "2620:fe::fe") == 0 ||          /* Quad9 IPv6 */
                         strcmp(ip, "2620:fe::9") == 0 ||
                         is_ipv6_local_resolver(ip) ||
+                        is_ipv6_orchidv2_resolver(ip) ||
                         is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||
                         is_ipv4_benchmark(ip) ||

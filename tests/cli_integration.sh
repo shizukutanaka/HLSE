@@ -7179,6 +7179,35 @@ else
     echo "  NOTE: unshare unavailable — p139 site-local-resolver SKIPPED."
 fi
 
+# ─── p140: N3 ORCHIDv2 (2001:20::/28) resolver coverage ─────────────────
+# ORCHIDv2 is cryptographic identifier space (RFC 7343), not locator space,
+# so it cannot be public Internet infrastructure any more than the local and
+# benchmark ranges N3 already knows. The upper boundary is 0x002f; 0x0030 is
+# outside the allocation and must remain unfamiliar.
+if unshare -rm true >/dev/null 2>&1; then
+    P140_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver 2001:20::1' \
+        'nameserver 2001:2f::1' > "$P140_RESOLV"
+    P140_OUT="$(P140_RESOLV="$P140_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P140_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P140_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P140_RC=0 || P140_RC=$?
+    if [ "$P140_RC" -eq 0 ] && ! echo "$P140_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:20::1 "; then rc=0; else rc=1; fi
+    check "p140: ORCHIDv2 resolver 2001:20::1 is not unfamiliar" "0" "$rc"
+    if [ "$P140_RC" -eq 0 ] && ! echo "$P140_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:2f::1 "; then rc=0; else rc=1; fi
+    check "p140: ORCHIDv2 upper-bound resolver 2001:2f::1 is not unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver 2001:30::1' > "$P140_RESOLV"
+    P140_OUT="$(P140_RESOLV="$P140_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P140_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P140_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P140_RC=0 || P140_RC=$?
+    if [ "$P140_RC" -eq 0 ] && echo "$P140_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:30::1 "; then rc=0; else rc=1; fi
+    check "p140: resolver outside 2001:20::/28 (2001:30::1) remains unfamiliar" "0" "$rc"
+    rm -f "$P140_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p140 ORCHIDv2-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""
