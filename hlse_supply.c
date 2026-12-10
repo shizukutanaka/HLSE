@@ -808,6 +808,22 @@ is_ipv6_local_resolver(const char *ip) {
            (first >= 0xfe80U && first <= 0xfeffU);
 }
 
+/* ORCHID space was 2001:10::/28 (RFC 4843): cryptographic identifiers, not
+ * locators. The allocation was deprecated rather than reassigned to ordinary
+ * public use, so a resolver in this historic identifier block is not public
+ * Internet infrastructure. The first hextet is exactly 0x2001 and the second
+ * is 0x0010..0x001f. Parse both numerically so textual lookalikes and
+ * malformed partial hextets stay out. */
+static int
+is_ipv6_orchidv1_resolver(const char *ip) {
+    unsigned int first;
+    unsigned int second;
+
+    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
+    if (!ipv6_second_hextet(ip, &second)) return 0;
+    return second >= 0x0010U && second <= 0x001fU;
+}
+
 /* ORCHIDv2 space is 2001:20::/28 (RFC 7343): cryptographic identifiers, not
  * locators, so it cannot be public Internet infrastructure. The first hextet
  * is exactly 0x2001 and the second is 0x0020..0x002f. Parse both numerically
@@ -1032,11 +1048,12 @@ hlse_check_network(void) {
                      * the parallel non-global local ranges (including IPv4
                      * loopback), 149.112 (Quad9), 208.67 (OpenDNS),
                      * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
-                     * (AdGuard), 156.154 (Neustar/UltraDNS), and ORCHIDv2
-                     * cryptographic-identifier space. "Known" here only
-                     * suppresses the unfamiliar-resolver heuristic for space
-                     * that cannot be public Internet infrastructure; it does
-                     * not make the resolver's answers trusted.                */
+                     * (AdGuard), 156.154 (Neustar/UltraDNS), and the
+                     * ORCHID/ORCHIDv2 cryptographic-identifier spaces.
+                     * "Known" here only suppresses the unfamiliar-resolver
+                     * heuristic for space that cannot be public Internet
+                     * infrastructure; it does not make the resolver's answers
+                     * trusted.                                                */
                     int is_known = (
                         strcmp(ip, "1.1.1.1") == 0 ||
                         strcmp(ip, "1.0.0.1") == 0 ||
@@ -1063,6 +1080,7 @@ hlse_check_network(void) {
                         strcmp(ip, "2620:fe::fe") == 0 ||          /* Quad9 IPv6 */
                         strcmp(ip, "2620:fe::9") == 0 ||
                         is_ipv6_local_resolver(ip) ||
+                        is_ipv6_orchidv1_resolver(ip) ||
                         is_ipv6_orchidv2_resolver(ip) ||
                         is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||

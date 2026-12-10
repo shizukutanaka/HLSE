@@ -7208,6 +7208,35 @@ else
     echo "  NOTE: unshare unavailable — p140 ORCHIDv2-resolver SKIPPED."
 fi
 
+# ─── p141: N3 ORCHID (2001:10::/28) resolver coverage ──────────────────
+# ORCHID was cryptographic identifier space (RFC 4843), not locator space,
+# and the deprecated allocation was not reassigned to ordinary public use.
+# The upper boundary is 0x001f; 0x000f is outside the allocation and must
+# remain unfamiliar.
+if unshare -rm true >/dev/null 2>&1; then
+    P141_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver 2001:10::1' \
+        'nameserver 2001:1f::1' > "$P141_RESOLV"
+    P141_OUT="$(P141_RESOLV="$P141_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P141_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P141_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P141_RC=0 || P141_RC=$?
+    if [ "$P141_RC" -eq 0 ] && ! echo "$P141_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:10::1 "; then rc=0; else rc=1; fi
+    check "p141: ORCHID resolver 2001:10::1 is not unfamiliar" "0" "$rc"
+    if [ "$P141_RC" -eq 0 ] && ! echo "$P141_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:1f::1 "; then rc=0; else rc=1; fi
+    check "p141: ORCHID upper-bound resolver 2001:1f::1 is not unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver 2001:0f::1' > "$P141_RESOLV"
+    P141_OUT="$(P141_RESOLV="$P141_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P141_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P141_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P141_RC=0 || P141_RC=$?
+    if [ "$P141_RC" -eq 0 ] && echo "$P141_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:0f::1 "; then rc=0; else rc=1; fi
+    check "p141: resolver outside 2001:10::/28 (2001:0f::1) remains unfamiliar" "0" "$rc"
+    rm -f "$P141_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p141 ORCHID-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""
