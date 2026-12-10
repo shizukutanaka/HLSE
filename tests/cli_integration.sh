@@ -7237,6 +7237,35 @@ else
     echo "  NOTE: unshare unavailable — p141 ORCHID-resolver SKIPPED."
 fi
 
+# ─── p142: N3 IPv6 benchmarking (2001:2::/48) resolver coverage ─────────
+# 2001:2::/48 is reserved for benchmarking (RFC 5180; IANA Globally Reachable
+# = False), matching IPv4 198.18.0.0/15 (RFC 2544) as space that cannot be
+# public Internet infrastructure. The third hextet must be 0x0000; 2001:2:1::1
+# is outside the /48 and must remain unfamiliar.
+if unshare -rm true >/dev/null 2>&1; then
+    P142_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver 2001:2::1' \
+        'nameserver 2001:2::ffff' > "$P142_RESOLV"
+    P142_OUT="$(P142_RESOLV="$P142_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P142_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P142_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P142_RC=0 || P142_RC=$?
+    if [ "$P142_RC" -eq 0 ] && ! echo "$P142_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:2::1 "; then rc=0; else rc=1; fi
+    check "p142: IPv6 benchmarking resolver 2001:2::1 is not unfamiliar" "0" "$rc"
+    if [ "$P142_RC" -eq 0 ] && ! echo "$P142_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:2::ffff "; then rc=0; else rc=1; fi
+    check "p142: IPv6 benchmarking resolver 2001:2::ffff is not unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver 2001:2:1::1' > "$P142_RESOLV"
+    P142_OUT="$(P142_RESOLV="$P142_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P142_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P142_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P142_RC=0 || P142_RC=$?
+    if [ "$P142_RC" -eq 0 ] && echo "$P142_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:2:1::1 "; then rc=0; else rc=1; fi
+    check "p142: resolver outside 2001:2::/48 (2001:2:1::1) remains unfamiliar" "0" "$rc"
+    rm -f "$P142_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p142 IPv6-benchmarking-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""

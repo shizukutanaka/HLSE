@@ -838,6 +838,95 @@ is_ipv6_orchidv2_resolver(const char *ip) {
     return second >= 0x0020U && second <= 0x002fU;
 }
 
+/* Scan one IPv6 hextet (1..4 hexadecimal digits in either case) at p, stopping
+ * at the first non-hex character or after four digits. Returns the digit count
+ * consumed and stores the numeric value in *hextet when non-NULL. */
+static int
+ipv6_scan_hextet(const char *p, unsigned int *hextet) {
+    unsigned int value = 0;
+    int digits = 0;
+
+    while (digits < 4) {
+        unsigned char c = (unsigned char)p[digits];
+        unsigned int nibble;
+
+        if (c >= '0' && c <= '9')
+            nibble = (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            nibble = (unsigned int)(c - 'a') + 10U;
+        else if (c >= 'A' && c <= 'F')
+            nibble = (unsigned int)(c - 'A') + 10U;
+        else
+            break;
+
+        value = value * 16U + nibble;
+        digits++;
+    }
+
+    if (digits > 0 && hextet) *hextet = value;
+    return digits;
+}
+
+/* Parse the third IPv6 hextet with the same rules as the first two, while also
+ * recognizing "::" zero-compression immediately after the second hextet (e.g.
+ * "2001:2::1"). When "::" compresses one or more zero groups there, the third
+ * hextet is 0x0000 provided the compressed tail is well-formed (at most five
+ * remaining hextets and no second "::"). */
+static int
+ipv6_third_hextet(const char *ip, unsigned int *hextet) {
+    unsigned int second;
+    const char *p;
+    unsigned int value = 0;
+    int digits;
+
+    if (!ipv6_second_hextet(ip, &second)) return 0;
+    p = strchr(ip, ':') + 1;
+    p = strchr(p, ':') + 1;
+
+    if (*p == ':') {
+        const char *tail = p + 1;
+        int tail_groups = 0;
+
+        if (*tail == ':') return 0;
+        while (*tail != '\0') {
+            int gdigits = ipv6_scan_hextet(tail, NULL);
+            if (gdigits == 0) return 0;
+            tail_groups++;
+            if (tail_groups > 5) return 0;
+            tail += gdigits;
+            if (*tail == '\0') break;
+            if (*tail != ':') return 0;
+            tail++;
+            if (*tail == '\0' || *tail == ':') return 0;
+        }
+        *hextet = 0U;
+        return 1;
+    }
+
+    digits = ipv6_scan_hextet(p, &value);
+    if (digits == 0 || p[digits] != ':') return 0;
+    *hextet = value;
+    return 1;
+}
+
+/* IPv6 benchmarking space is 2001:2::/48 (RFC 5180; IANA Globally Reachable
+ * = False): reserved for device benchmarking like IPv4 198.18.0.0/15 (RFC
+ * 2544), so it cannot be public Internet infrastructure. The first three
+ * hextets are exactly 0x2001, 0x0002, and 0x0000 (either explicit "0" or
+ * compressed via "::"). Parse them numerically so textual lookalikes and
+ * addresses outside the /48 (such as 2001:2:1::1 or 2001:3::1) stay out. */
+static int
+is_ipv6_benchmarking_resolver(const char *ip) {
+    unsigned int first;
+    unsigned int second;
+    unsigned int third;
+
+    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
+    if (!ipv6_second_hextet(ip, &second) || second != 0x0002U) return 0;
+    if (!ipv6_third_hextet(ip, &third)) return 0;
+    return third == 0x0000U;
+}
+
 /* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
  * cannot be public Internet infrastructure; 127.0.0.53 is the usual
  * systemd-resolved stub. Parse the first octet numerically and require the
@@ -1049,11 +1138,11 @@ hlse_check_network(void) {
                      * loopback), 149.112 (Quad9), 208.67 (OpenDNS),
                      * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
                      * (AdGuard), 156.154 (Neustar/UltraDNS), and the
-                     * ORCHID/ORCHIDv2 cryptographic-identifier spaces.
-                     * "Known" here only suppresses the unfamiliar-resolver
-                     * heuristic for space that cannot be public Internet
-                     * infrastructure; it does not make the resolver's answers
-                     * trusted.                                                */
+                     * ORCHID/ORCHIDv2 cryptographic-identifier and IPv6
+                     * benchmarking spaces. "Known" here only suppresses the
+                     * unfamiliar-resolver heuristic for space that cannot be
+                     * public Internet infrastructure; it does not make the
+                     * resolver's answers trusted.                             */
                     int is_known = (
                         strcmp(ip, "1.1.1.1") == 0 ||
                         strcmp(ip, "1.0.0.1") == 0 ||
@@ -1082,6 +1171,7 @@ hlse_check_network(void) {
                         is_ipv6_local_resolver(ip) ||
                         is_ipv6_orchidv1_resolver(ip) ||
                         is_ipv6_orchidv2_resolver(ip) ||
+                        is_ipv6_benchmarking_resolver(ip) ||
                         is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||
                         is_ipv4_benchmark(ip) ||
