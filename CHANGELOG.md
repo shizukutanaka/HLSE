@@ -5,6 +5,12 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`network` N3: deprecated ORCHID IPv6 resolvers (2001:10::/28) were
+  flagged unfamiliar.** RFC 4843 allocated this range for cryptographic
+  identifiers rather than locators, and the deprecated allocation was not
+  reassigned to ordinary public use, so it cannot be public Internet
+  infrastructure. N3 now treats second hextets 0x0010..0x001f as known for
+  unfamiliar-resolver purposes; 0x000f remains unfamiliar. +3 cases (p141).
 - **`network` N3: legacy site-local IPv6 resolvers (fec0::/10) were flagged
   unfamiliar.** The IPv6 local-resolver classification covered unique-local
   fc00::/7 and link-local fe80::/10, but not the deprecated site-local range
