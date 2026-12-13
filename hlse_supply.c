@@ -927,6 +927,21 @@ is_ipv6_benchmarking_resolver(const char *ip) {
     return third == 0x0000U;
 }
 
+/* IPv6 AMT (Automatic Multicast Tunneling) space is 2001:3::/32 (RFC 7450;
+ * IANA Globally Reachable = False): reserved for AMT relays/gateways, so it
+ * cannot be public Internet infrastructure. The first two hextets are
+ * exactly 0x2001 and 0x0003; parse them numerically so textual lookalikes
+ * and addresses outside the /32 (such as 2001:4::1) stay out. */
+static int
+is_ipv6_amt_resolver(const char *ip) {
+    unsigned int first;
+    unsigned int second;
+
+    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
+    if (!ipv6_second_hextet(ip, &second)) return 0;
+    return second == 0x0003U;
+}
+
 /* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
  * cannot be public Internet infrastructure; 127.0.0.53 is the usual
  * systemd-resolved stub. Parse the first octet numerically and require the
@@ -1138,11 +1153,11 @@ hlse_check_network(void) {
                      * loopback), 149.112 (Quad9), 208.67 (OpenDNS),
                      * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
                      * (AdGuard), 156.154 (Neustar/UltraDNS), and the
-                     * ORCHID/ORCHIDv2 cryptographic-identifier and IPv6
-                     * benchmarking spaces. "Known" here only suppresses the
-                     * unfamiliar-resolver heuristic for space that cannot be
-                     * public Internet infrastructure; it does not make the
-                     * resolver's answers trusted.                             */
+                     * ORCHID/ORCHIDv2 cryptographic-identifier, IPv6
+                     * benchmarking, and AMT spaces. "Known" here only
+                     * suppresses the unfamiliar-resolver heuristic for space
+                     * that cannot be public Internet infrastructure; it does
+                     * not make the resolver's answers trusted.               */
                     int is_known = (
                         strcmp(ip, "1.1.1.1") == 0 ||
                         strcmp(ip, "1.0.0.1") == 0 ||
@@ -1172,6 +1187,7 @@ hlse_check_network(void) {
                         is_ipv6_orchidv1_resolver(ip) ||
                         is_ipv6_orchidv2_resolver(ip) ||
                         is_ipv6_benchmarking_resolver(ip) ||
+                        is_ipv6_amt_resolver(ip) ||
                         is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||
                         is_ipv4_benchmark(ip) ||
