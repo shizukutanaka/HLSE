@@ -7266,6 +7266,35 @@ else
     echo "  NOTE: unshare unavailable — p142 IPv6-benchmarking-resolver SKIPPED."
 fi
 
+# ─── p143: N3 AMT (2001:3::/32) resolver coverage ───────────────────────
+# 2001:3::/32 is reserved for AMT relays/gateways (RFC 7450; IANA Globally
+# Reachable = False), so it cannot be public Internet infrastructure. The
+# second hextet must be exactly 0x0003; 2001:4::1 is outside the /32 and
+# must remain unfamiliar.
+if unshare -rm true >/dev/null 2>&1; then
+    P143_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver 2001:3::1' \
+        'nameserver 2001:3::ffff' > "$P143_RESOLV"
+    P143_OUT="$(P143_RESOLV="$P143_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P143_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P143_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P143_RC=0 || P143_RC=$?
+    if [ "$P143_RC" -eq 0 ] && ! echo "$P143_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:3::1 "; then rc=0; else rc=1; fi
+    check "p143: AMT resolver 2001:3::1 is not unfamiliar" "0" "$rc"
+    if [ "$P143_RC" -eq 0 ] && ! echo "$P143_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:3::ffff "; then rc=0; else rc=1; fi
+    check "p143: AMT resolver 2001:3::ffff is not unfamiliar" "0" "$rc"
+
+    printf '%s\n' 'nameserver 2001:4::1' > "$P143_RESOLV"
+    P143_OUT="$(P143_RESOLV="$P143_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P143_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P143_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P143_RC=0 || P143_RC=$?
+    if [ "$P143_RC" -eq 0 ] && echo "$P143_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:4::1 "; then rc=0; else rc=1; fi
+    check "p143: resolver outside 2001:3::/32 (2001:4::1) remains unfamiliar" "0" "$rc"
+    rm -f "$P143_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p143 AMT-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""
