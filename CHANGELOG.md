@@ -5,6 +5,13 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **The p53/p61 audit checks no longer depend on host sudoers state.**
+  They assumed the machine running the suite had a NOPASSWD entry in
+  `/etc/sudoers`, so the HIGH-finding remediation and `high_count` assertions
+  failed on an ordinary host whose sudoers is clean. The checks now create a
+  controlled A6 shell-rc HIGH finding in a temporary HOME, preserving the
+  remediation/count assertions without making machine-specific sudoers content
+  a test invariant.
 - **`network` N3: deprecated ORCHID IPv6 resolvers (2001:10::/28) were
   flagged unfamiliar.** RFC 4843 allocated this range for cryptographic
   identifiers rather than locators, and the deprecated allocation was not
