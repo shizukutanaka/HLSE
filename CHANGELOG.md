@@ -5,6 +5,13 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`network` N3's AS112-v6 unfamiliar-resolver classification is now
+  regression-pinned.** RFC 7535 and the IANA IPv6 special-purpose registry
+  record 2001:4:112::/48 as globally reachable anycast sink infrastructure;
+  it is neither non-global special-use space nor a general-purpose recursive
+  resolver, so the existing unfamiliar verdict is the correct classification.
+  The service address and the upper boundary of the /48 are covered. No
+  runtime behavior change. +2 cases (p144).
 - **The p53/p61 audit checks no longer depend on host sudoers state.**
   They assumed the machine running the suite had a NOPASSWD entry in
   `/etc/sudoers`, so the HIGH-finding remediation and `high_count` assertions
