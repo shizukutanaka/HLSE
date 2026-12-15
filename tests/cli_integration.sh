@@ -7312,6 +7312,29 @@ else
     echo "  NOTE: unshare unavailable — p143 AMT-resolver SKIPPED."
 fi
 
+# ─── p144: N3 AS112-v6 (2001:4:112::/48) stays unfamiliar ─────────────
+# IANA registers AS112-v6 as Globally Reachable = True (RFC 7535): it is
+# public anycast sink infrastructure, not non-global special-use space, so N3
+# must not give it the exemption used for local/benchmark ranges. It is also
+# not a general-purpose recursive resolver like the named public resolvers, so
+# configuring it as a nameserver remains an unfamiliar-resolver signal.
+if unshare -rm true >/dev/null 2>&1; then
+    P144_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver 2001:4:112::1' \
+        'nameserver 2001:4:112:ffff:ffff:ffff:ffff:ffff' > "$P144_RESOLV"
+    P144_OUT="$(P144_RESOLV="$P144_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P144_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P144_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P144_RC=0 || P144_RC=$?
+    if [ "$P144_RC" -eq 0 ] && echo "$P144_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:4:112::1 "; then rc=0; else rc=1; fi
+    check "p144: AS112-v6 service resolver 2001:4:112::1 remains unfamiliar" "0" "$rc"
+    if [ "$P144_RC" -eq 0 ] && echo "$P144_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 2001:4:112:ffff:ffff:ffff:ffff:ffff "; then rc=0; else rc=1; fi
+    check "p144: AS112-v6 upper-bound resolver remains unfamiliar" "0" "$rc"
+    rm -f "$P144_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p144 AS112-v6-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""
