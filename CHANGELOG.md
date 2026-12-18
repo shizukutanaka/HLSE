@@ -5,6 +5,19 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`network` N3: seven non-global special-purpose IPv6 ranges were flagged
+  unfamiliar.** The current IANA IPv6 special-purpose registry records
+  `::/128` (unspecified, RFC 4291), `::ffff:0:0/96` (IPv4-mapped, RFC 4291),
+  `64:ff9b:1::/48` (local-use IPv4/IPv6 translation, RFC 8215), `100::/64`
+  (discard-only, RFC 6666), `100:0:0:1::/64` (dummy prefix, RFC 9780),
+  `2001:db8::/32` (documentation, RFC 3849), and `3fff::/20` (documentation,
+  RFC 9637) as Globally Reachable = False. N3 now parses IPv6 addresses into
+  bounded numeric hextets — including `::` compression and a dotted-decimal
+  final 32 bits — and treats exactly those ranges as known for
+  unfamiliar-resolver purposes. Neighboring space remains unfamiliar,
+  including `::2`, `::fffe:ffff:ffff`, globally reachable `64:ff9b::/96`,
+  `64:ff9b:2::1`, `100:0:0:2::1`, `2001:db7::1`, `2001:db9::1`,
+  `3ffe::1`, and `3fff:1000::1`. +24 cases (p146–p152).
 - **`network` N3: SRv6 SID IPv6 resolvers (5f00::/16) were flagged
   unfamiliar.** RFC 9602 allocates 5f00::/16 for Segment Routing over IPv6
   segment identifiers, and the IANA IPv6 special-purpose registry records it

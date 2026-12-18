@@ -7368,6 +7368,79 @@ else
     echo "  NOTE: unshare unavailable — p145 SRv6-SID-resolver SKIPPED."
 fi
 
+# ─── p146–p152: N3 non-global special-purpose IPv6 resolver coverage ─────
+# The IANA IPv6 special-purpose registry records these seven ranges as
+# Globally Reachable = False, so they cannot be public Internet infrastructure.
+# Each positive pin is paired with neighboring space that must remain
+# unfamiliar. The fixture is independently verified with cmp inside a
+# user+mount namespace before hlse_core runs.
+if unshare -rm true >/dev/null 2>&1; then
+    P146_RESOLV="$(mktemp)"
+
+    p146_probe() {
+        printf 'nameserver %s\n' "$1" > "$P146_RESOLV"
+        P146_OUT="$(P146_RESOLV="$P146_RESOLV" unshare -rm sh -c \
+            'mount --bind "$P146_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P146_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+            && P146_RC=0 || P146_RC=$?
+    }
+
+    p146_expect_known() {
+        p146_probe "$1"
+        if [ "$P146_RC" -eq 0 ] &&
+           ! echo "$P146_OUT" | grep -qF "N3: Unfamiliar DNS resolver: $1 " &&
+           ! echo "$P146_OUT" | grep -qF "N3: No DNS nameserver configured"; then rc=0; else rc=1; fi
+        check "$2" "0" "$rc"
+    }
+
+    p146_expect_unfamiliar() {
+        p146_probe "$1"
+        if [ "$P146_RC" -eq 0 ] && echo "$P146_OUT" | grep -qF "N3: Unfamiliar DNS resolver: $1 "; then rc=0; else rc=1; fi
+        check "$2" "0" "$rc"
+    }
+
+    for addr in '::' '0:0:0:0:0:0:0:0'; do
+        p146_expect_known "$addr" "p146: unspecified resolver $addr is not unfamiliar"
+    done
+    p146_expect_unfamiliar '::2' 'p146: resolver outside ::/128 (::2) remains unfamiliar'
+
+    for addr in '::ffff:c000:201' '::ffff:192.0.2.1'; do
+        p146_expect_known "$addr" "p147: IPv4-mapped resolver $addr is not unfamiliar"
+    done
+    p146_expect_unfamiliar '::fffe:ffff:ffff' 'p147: resolver outside ::ffff:0:0/96 remains unfamiliar'
+
+    for addr in '64:ff9b:1::1' '64:ff9b:1:ffff:ffff:ffff:ffff:ffff'; do
+        p146_expect_known "$addr" "p148: local translation resolver $addr is not unfamiliar"
+    done
+    p146_expect_unfamiliar '64:ff9b::1' 'p148: global translation resolver 64:ff9b::1 remains unfamiliar'
+    p146_expect_unfamiliar '64:ff9b:2::1' 'p148: resolver outside 64:ff9b:1::/48 remains unfamiliar'
+
+    for addr in '100::1' '100:0:0:0:ffff:ffff:ffff:ffff'; do
+        p146_expect_known "$addr" "p149: discard-only resolver $addr is not unfamiliar"
+    done
+    p146_expect_unfamiliar '100:0:0:2::1' 'p149: resolver outside 100::/64 remains unfamiliar'
+
+    for addr in '100:0:0:1::1' '100:0:0:1:ffff:ffff:ffff:ffff'; do
+        p146_expect_known "$addr" "p150: dummy-prefix resolver $addr is not unfamiliar"
+    done
+    p146_expect_unfamiliar '100:0:0:2::1' 'p150: resolver outside 100:0:0:1::/64 remains unfamiliar'
+
+    for addr in '2001:db8::1' '2001:db8:ffff:ffff:ffff:ffff:ffff:ffff'; do
+        p146_expect_known "$addr" "p151: documentation resolver $addr is not unfamiliar"
+    done
+    p146_expect_unfamiliar '2001:db7::1' 'p151: resolver below 2001:db8::/32 remains unfamiliar'
+    p146_expect_unfamiliar '2001:db9::1' 'p151: resolver above 2001:db8::/32 remains unfamiliar'
+
+    for addr in '3fff::1' '3fff:fff::1'; do
+        p146_expect_known "$addr" "p152: documentation resolver $addr is not unfamiliar"
+    done
+    p146_expect_unfamiliar '3fff:1000::1' 'p152: resolver above 3fff::/20 remains unfamiliar'
+    p146_expect_unfamiliar '3ffe::1' 'p152: resolver outside 3fff::/20 (3ffe::1) remains unfamiliar'
+
+    rm -f "$P146_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p146-p152 special-purpose-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""

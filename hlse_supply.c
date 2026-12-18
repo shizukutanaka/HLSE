@@ -24,6 +24,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <ctype.h>
+#include <arpa/inet.h>
 
 #include "hlse_supply.h"
 #include "hlse_util.h"
@@ -955,6 +956,116 @@ is_ipv6_srv6_resolver(const char *ip) {
     return first == 0x5f00U;
 }
 
+/* Parse an IPv6 address into its eight 16-bit hextets. inet_pton is a
+ * libc text-conversion function, not a network operation: it performs no
+ * socket, resolver, or other network syscall, so the zero-network invariant
+ * is preserved while malformed input and alternative spellings are handled
+ * by the same well-tested parser the host libc already provides. */
+static int
+ipv6_parse_hextets(const char *ip, unsigned int out[8]) {
+    struct in6_addr addr;
+    int i;
+
+    if (inet_pton(AF_INET6, ip, &addr) != 1) return 0;
+    for (i = 0; i < 8; i++) {
+        out[i] = ((unsigned int)addr.s6_addr[i * 2] << 8) |
+                 (unsigned int)addr.s6_addr[i * 2 + 1];
+    }
+    return 1;
+}
+
+/* The IPv6 unspecified address is exactly ::/128 (RFC 4291; IANA Globally
+ * Reachable = False). Parse all eight hextets numerically so compressed and
+ * expanded spellings denote the same address; nonzero loopback (::1) and
+ * every other nonzero address stay outside. */
+static int
+is_ipv6_unspecified_resolver(const char *ip) {
+    unsigned int h[8];
+    int i;
+
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    for (i = 0; i < 8; i++) {
+        if (h[i] != 0U) return 0;
+    }
+    return 1;
+}
+
+/* IPv4-mapped IPv6 address space is ::ffff:0:0/96 (RFC 4291; IANA Globally
+ * Reachable = False): the first five hextets are zero and the sixth is
+ * 0xffff, while the final 32 bits carry the embedded IPv4 address. Parse the
+ * full address so hexadecimal and dotted-decimal spellings both match while
+ * adjacent space such as ::fffe:0:0 stays out. */
+static int
+is_ipv6_ipv4_mapped_resolver(const char *ip) {
+    unsigned int h[8];
+    int i;
+
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    for (i = 0; i < 5; i++) {
+        if (h[i] != 0U) return 0;
+    }
+    return h[5] == 0xffffU;
+}
+
+/* The local-use IPv4/IPv6 translation prefix is 64:ff9b:1::/48 (RFC 8215;
+ * IANA Globally Reachable = False). It is distinct from the globally
+ * reachable 64:ff9b::/96 translation prefix, so the first three hextets must
+ * be exactly 0x0064, 0xff9b, and 0x0001; both 64:ff9b::/96 and 64:ff9b:2::/48
+ * stay out. */
+static int
+is_ipv6_translation_local_resolver(const char *ip) {
+    unsigned int h[8];
+
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x0064U && h[1] == 0xff9bU && h[2] == 0x0001U;
+}
+
+/* Discard-only space is 100::/64 (RFC 6666; IANA Globally Reachable =
+ * False). The first four hextets are exactly 0x0100, zero, zero, zero. In
+ * particular the neighboring dummy prefix 100:0:0:1::/64 is not part of this
+ * range and is classified separately below. */
+static int
+is_ipv6_discard_only_resolver(const char *ip) {
+    unsigned int h[8];
+
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x0100U && h[1] == 0U && h[2] == 0U && h[3] == 0U;
+}
+
+/* The dummy IPv6 prefix is 100:0:0:1::/64 (RFC 9780; IANA Globally
+ * Reachable = False). The first four hextets are exactly 0x0100, zero, zero,
+ * one; neighboring 100:0:0:2::/64 space stays out. */
+static int
+is_ipv6_dummy_prefix_resolver(const char *ip) {
+    unsigned int h[8];
+
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x0100U && h[1] == 0U && h[2] == 0U && h[3] == 1U;
+}
+
+/* Documentation space is 2001:db8::/32 (RFC 3849; IANA Globally Reachable =
+ * False). The first two hextets are exactly 0x2001 and 0x0db8; adjacent
+ * 2001:db7::/32 and 2001:db9::/32 space stays out. */
+static int
+is_ipv6_documentation_2001_resolver(const char *ip) {
+    unsigned int h[8];
+
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x2001U && h[1] == 0x0db8U;
+}
+
+/* Additional documentation space is 3fff::/20 (RFC 9637; IANA Globally
+ * Reachable = False). The /20 is first hextet 0x3fff plus a zero high nibble
+ * in the second hextet (0x0000..0x0fff); 3fff:1000:: and adjacent first hextets
+ * stay out. */
+static int
+is_ipv6_documentation_3fff_resolver(const char *ip) {
+    unsigned int h[8];
+
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x3fffU && h[1] <= 0x0fffU;
+}
+
 /* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
  * cannot be public Internet infrastructure; 127.0.0.53 is the usual
  * systemd-resolved stub. Parse the first octet numerically and require the
@@ -1167,10 +1278,12 @@ hlse_check_network(void) {
                      * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
                      * (AdGuard), 156.154 (Neustar/UltraDNS), and the
                      * ORCHID/ORCHIDv2 cryptographic-identifier, IPv6
-                     * benchmarking, AMT, and SRv6 SID spaces. "Known" here only
-                     * suppresses the unfamiliar-resolver heuristic for space
-                     * that cannot be public Internet infrastructure; it does
-                     * not make the resolver's answers trusted.               */
+                     * benchmarking, AMT, SRv6 SID, unspecified, IPv4-mapped,
+                     * local translation, discard-only, dummy-prefix, and
+                     * documentation spaces. "Known" here only suppresses the
+                     * unfamiliar-resolver heuristic for space that cannot be
+                     * public Internet infrastructure; it does not make the
+                     * resolver's answers trusted.                             */
                     int is_known = (
                         strcmp(ip, "1.1.1.1") == 0 ||
                         strcmp(ip, "1.0.0.1") == 0 ||
@@ -1202,6 +1315,13 @@ hlse_check_network(void) {
                         is_ipv6_benchmarking_resolver(ip) ||
                         is_ipv6_amt_resolver(ip) ||
                         is_ipv6_srv6_resolver(ip) ||
+                        is_ipv6_unspecified_resolver(ip) ||
+                        is_ipv6_ipv4_mapped_resolver(ip) ||
+                        is_ipv6_translation_local_resolver(ip) ||
+                        is_ipv6_discard_only_resolver(ip) ||
+                        is_ipv6_dummy_prefix_resolver(ip) ||
+                        is_ipv6_documentation_2001_resolver(ip) ||
+                        is_ipv6_documentation_3fff_resolver(ip) ||
                         is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||
                         is_ipv4_benchmark(ip) ||
