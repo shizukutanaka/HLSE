@@ -7335,6 +7335,39 @@ else
     echo "  NOTE: unshare unavailable — p144 AS112-v6-resolver SKIPPED."
 fi
 
+# ─── p145: N3 SRv6 SID (5f00::/16) resolver coverage ──────────────────
+# 5f00::/16 is reserved for SRv6 segment identifiers (RFC 9602; IANA Globally
+# Reachable = False), so it cannot be public Internet infrastructure. The /16
+# is exactly first hextet 0x5f00; 0x5e00 and 0x5f01 are outside the allocation
+# and must remain unfamiliar.
+if unshare -rm true >/dev/null 2>&1; then
+    P145_RESOLV="$(mktemp)"
+    printf '%s\n' \
+        'nameserver 5f00::1' \
+        'nameserver 5f00:abcd:1234::53' > "$P145_RESOLV"
+    P145_OUT="$(P145_RESOLV="$P145_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P145_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P145_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P145_RC=0 || P145_RC=$?
+    if [ "$P145_RC" -eq 0 ] && ! echo "$P145_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 5f00::1 "; then rc=0; else rc=1; fi
+    check "p145: SRv6 SID resolver 5f00::1 is not unfamiliar" "0" "$rc"
+    if [ "$P145_RC" -eq 0 ] && ! echo "$P145_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 5f00:abcd:1234::53 "; then rc=0; else rc=1; fi
+    check "p145: SRv6 SID resolver 5f00:abcd:1234::53 is not unfamiliar" "0" "$rc"
+
+    printf '%s\n' \
+        'nameserver 5e00::1' \
+        'nameserver 5f01::1' > "$P145_RESOLV"
+    P145_OUT="$(P145_RESOLV="$P145_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P145_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P145_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network; rc=$?; [ "$rc" -le 1 ] || exit 43; exit 0' 2>&1)" \
+        && P145_RC=0 || P145_RC=$?
+    if [ "$P145_RC" -eq 0 ] && echo "$P145_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 5e00::1 "; then rc=0; else rc=1; fi
+    check "p145: resolver outside 5f00::/16 (5e00::1) remains unfamiliar" "0" "$rc"
+    if [ "$P145_RC" -eq 0 ] && echo "$P145_OUT" | grep -qF "N3: Unfamiliar DNS resolver: 5f01::1 "; then rc=0; else rc=1; fi
+    check "p145: resolver outside 5f00::/16 (5f01::1) remains unfamiliar" "0" "$rc"
+    rm -f "$P145_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p145 SRv6-SID-resolver SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""

@@ -942,6 +942,19 @@ is_ipv6_amt_resolver(const char *ip) {
     return second == 0x0003U;
 }
 
+/* SRv6 SID space is 5f00::/16 (RFC 9602; IANA Globally Reachable = False):
+ * reserved for Segment Routing over IPv6 segment identifiers, so it cannot
+ * be public Internet infrastructure. The /16 is exactly the first hextet
+ * 0x5f00; parse it numerically so adjacent space (0x5e00 or 0x5f01) stays
+ * out. */
+static int
+is_ipv6_srv6_resolver(const char *ip) {
+    unsigned int first;
+
+    if (!ipv6_first_hextet(ip, &first)) return 0;
+    return first == 0x5f00U;
+}
+
 /* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
  * cannot be public Internet infrastructure; 127.0.0.53 is the usual
  * systemd-resolved stub. Parse the first octet numerically and require the
@@ -1154,7 +1167,7 @@ hlse_check_network(void) {
                      * 64.6 (Verisign), 185.228 (CleanBrowsing), 94.140
                      * (AdGuard), 156.154 (Neustar/UltraDNS), and the
                      * ORCHID/ORCHIDv2 cryptographic-identifier, IPv6
-                     * benchmarking, and AMT spaces. "Known" here only
+                     * benchmarking, AMT, and SRv6 SID spaces. "Known" here only
                      * suppresses the unfamiliar-resolver heuristic for space
                      * that cannot be public Internet infrastructure; it does
                      * not make the resolver's answers trusted.               */
@@ -1188,6 +1201,7 @@ hlse_check_network(void) {
                         is_ipv6_orchidv2_resolver(ip) ||
                         is_ipv6_benchmarking_resolver(ip) ||
                         is_ipv6_amt_resolver(ip) ||
+                        is_ipv6_srv6_resolver(ip) ||
                         is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||
                         is_ipv4_benchmark(ip) ||

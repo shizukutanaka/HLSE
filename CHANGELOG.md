@@ -5,6 +5,13 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`network` N3: SRv6 SID IPv6 resolvers (5f00::/16) were flagged
+  unfamiliar.** RFC 9602 allocates 5f00::/16 for Segment Routing over IPv6
+  segment identifiers, and the IANA IPv6 special-purpose registry records it
+  as Globally Reachable = False, so it cannot be public Internet
+  infrastructure. N3 now treats first hextet 0x5f00 as known for
+  unfamiliar-resolver purposes; adjacent 0x5e00 and 0x5f01 space remains
+  unfamiliar. +4 cases (p145).
 - **`network` N3's AS112-v6 unfamiliar-resolver classification is now
   regression-pinned.** RFC 7535 and the IANA IPv6 special-purpose registry
   record 2001:4:112::/48 as globally reachable anycast sink infrastructure;
