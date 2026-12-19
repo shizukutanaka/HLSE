@@ -7441,6 +7441,53 @@ else
     echo "  NOTE: unshare unavailable — p146-p152 special-purpose-resolver SKIPPED."
 fi
 
+# ─── P153: scan physical-line fragmentation must not hide secrets ─────────
+# Minified bundles and generated .env files can put thousands of bytes on one
+# line. The scanner reads lines in 4095-byte chunks; before the boundary-aware
+# rewind, a secret split across a chunk boundary disappeared and the gate
+# exited 0. Positive controls use the same fixture shape with the key fully
+# inside one chunk, so the boundary cases cannot pass vacuously.
+P153_DIR=$(mktemp -d)
+mkdir -p "$P153_DIR/control" "$P153_DIR/first" "$P153_DIR/second" \
+    "$P153_DIR/benign" "$P153_DIR/lineno"
+python3 - "$P153_DIR" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+key = "AKIA1234567890" + "ABCDEF"
+prefix = 'var filler="'
+mid = '";var aws="'
+suffix = '";'
+def bundle(path, key_start):
+    filler_len = key_start - len(prefix) - len(mid)
+    text = prefix + "x" * filler_len + mid + key + suffix + "\n"
+    assert text.index(key) == key_start
+    with open(path, "w", encoding="ascii") as f:
+        f.write(text)
+# 4000: entirely before the first 4095-byte chunk boundary (positive control).
+bundle(os.path.join(root, "control", "bundle.js"), 4000)
+# 4092/8187: only the first few key bytes fit in the first/second chunk.
+bundle(os.path.join(root, "first", "bundle.js"), 4092)
+bundle(os.path.join(root, "second", "bundle.js"), 8187)
+with open(os.path.join(root, "benign", "bundle.js"), "w", encoding="ascii") as f:
+    f.write(("x" * 98 + "; ") * 200 + "\n")
+with open(os.path.join(root, "lineno", "lines.js"), "w", encoding="ascii") as f:
+    f.write("x" * 6000 + "\n" + "t=\"" + key + "\"\n")
+PYEOF
+./hlse_core -q scan "$P153_DIR/control" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p153: control secret inside one scan chunk is detected" "1" "$rc"
+./hlse_core -q scan "$P153_DIR/first" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p153: secret crossing the first 4095-byte scan boundary is detected" "1" "$rc"
+./hlse_core -q scan "$P153_DIR/second" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p153: secret crossing the second scan boundary is detected" "1" "$rc"
+./hlse_core -q scan "$P153_DIR/benign" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p153: 20KB benign minified line stays clean" "0" "$rc"
+./hlse_core --json scan "$P153_DIR/lineno" >"$P153_DIR/out.json" 2>/dev/null && rc=0 || rc=$?
+check "p153: long first line plus a later secret keeps exit code 1" "1" "$rc"
+python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1]) if x.strip()]; assert any(d.get("kind") == "secret" and d.get("line") == 2 for d in rows), rows' "$P153_DIR/out.json" \
+    && check "p153: secret after a fragmented long line reports physical line 2" "0" "0" \
+    || check "p153: secret after a fragmented long line reports physical line 2" "0" "1"
+rm -rf "$P153_DIR"
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""

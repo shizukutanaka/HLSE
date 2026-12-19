@@ -5,6 +5,14 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`scan` no longer loses ordinary delimited secrets split across its
+  4095-byte read chunks.** A minified bundle or generated single-line file
+  could place only the first few bytes of a credential in one `fgets` chunk
+  and the rest in the next, so neither fragment matched and the gate exited
+  0. Overlong physical-line reads now rewind to the last nearby structural
+  separator before scanning, preserving tokens across repeated chunk
+  boundaries and keeping reported line numbers physical rather than counting
+  fragments as lines. +6 cases (p153).
 - **`network` N3: seven non-global special-purpose IPv6 ranges were flagged
   unfamiliar.** The current IANA IPv6 special-purpose registry records
   `::/128` (unspecified, RFC 4291), `::ffff:0:0/96` (IPv4-mapped, RFC 4291),

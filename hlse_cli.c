@@ -33,6 +33,7 @@
 #include "hlse_secrets.h"  /* SecretVerdict, hlse_scan_secrets */
 #include "hlse_alert.h"    /* hlse_alert_init/emit/shutdown */
 
+#include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/wait.h>     /* waitpid — reap the `git log` child (P0-2) */
 #include <dirent.h>
@@ -43,6 +44,20 @@
 #include "hlse_cli.h"
 
 #define HLSE_BUILD_DATE    __DATE__
+
+/* Chunk-boundary punctuation for scan's fixed-size line reader. When a
+ * physical line is longer than the reader, backing up to the last nearby
+ * separator keeps a token/assignment/string literal atomic across the next
+ * read instead of scanning two half-tokens. These are structural delimiters,
+ * not characters ordinarily part of base64url/API-token bodies. */
+static int
+scan_chunk_separator(unsigned char c) {
+    return isspace(c) ||
+           c == '"' || c == '\'' || c == '`' || c == ',' ||
+           c == ';' || c == '(' || c == ')' || c == '[' ||
+           c == ']' || c == '{' || c == '}' || c == '<' ||
+           c == '>';
+}
 
 /* ───────────────── blast-radius / asset-class correlation ─────────────────
  * A leaked credential's danger is not its count but what the *set* of leaked
@@ -2543,7 +2558,7 @@ cmd_scan(int argc, char **argv, int idx, const CliOpts *o) {
                     }
                     if (fp) {
                         char line[4096];
-                        int lineno = 0;
+                        int lineno = 0, at_bol = 1;
                         /* Bound the bytes inspected per file (8 MB) so a
                          * giant file cannot stall the scan, while still
                          * covering far more than the old 1 MB hard skip. */
@@ -2551,8 +2566,40 @@ cmd_scan(int argc, char **argv, int idx, const CliOpts *o) {
                         const size_t SCAN_BUDGET = 8u * 1024u * 1024u;
                         while (scanned_bytes < SCAN_BUDGET &&
                                fgets(line, sizeof(line), fp)) {
-                            lineno++;
-                            scanned_bytes += strlen(line);
+                            size_t line_len = strlen(line);
+                            /* A full chunk without a newline is a fragment of
+                             * one physical line, not a line. Rewind to the
+                             * last separator in its trailing window when one
+                             * exists so the next chunk starts at a token
+                             * boundary; otherwise a credential split at byte
+                             * 4095 is scanned as two harmless half-strings. */
+                            if (line_len == sizeof(line) - 1u &&
+                                line[line_len - 1u] != '\n') {
+                                size_t min_pos = line_len > 512u
+                                    ? line_len - 512u : 0u;
+                                size_t cut = line_len;
+                                size_t pos = line_len - 1u;
+                                for (;;) {
+                                    if (pos + 1u < line_len &&
+                                        scan_chunk_separator(
+                                            (unsigned char)line[pos])) {
+                                        cut = pos + 1u;
+                                        break;
+                                    }
+                                    if (pos == min_pos) break;
+                                    pos--;
+                                }
+                                if (cut < line_len &&
+                                    fseeko(fp, -(off_t)(line_len - cut),
+                                           SEEK_CUR) == 0) {
+                                    line[cut] = '\0';
+                                    line_len = cut;
+                                }
+                            }
+                            if (at_bol) lineno++;
+                            at_bol = line_len > 0u &&
+                                line[line_len - 1u] == '\n';
+                            scanned_bytes += line_len;
                             /* Indirect prompt injection: an agent reading
                              * a repo consumes these files directly, so the
                              * poisoned-document/skill-file path runs
