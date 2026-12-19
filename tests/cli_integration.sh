@@ -7488,6 +7488,70 @@ python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1]) if x
     || check "p153: secret after a fragmented long line reports physical line 2" "0" "1"
 rm -rf "$P153_DIR"
 
+# ─── P154: manifest physical-line fragmentation must not hide dependencies ─
+# Compact machine-generated package.json files often put the whole dependency
+# object on one line. The manifest reader uses the same 4095-byte chunks as
+# scan; if a dependency key or its colon straddles that boundary, the partial
+# key is discarded and the summary can claim zero packages checked. Controls
+# keep the same dependency fully inside a chunk or use a benign exact name, so
+# these cases cannot pass vacuously.
+P154_DIR=$(mktemp -d)
+mkdir -p "$P154_DIR/control" "$P154_DIR/colon" "$P154_DIR/first" \
+    "$P154_DIR/second" "$P154_DIR/benign" "$P154_DIR/whitespace"
+python3 - "$P154_DIR" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+pre1 = '{"name":"probe","description":"'
+pre2 = '","dependencies":{'
+def manifest(path, key_start, dep="lodashh"):
+    filler_len = key_start - len(pre1) - len(pre2)
+    text = (pre1 + "x" * filler_len + pre2 + '"' + dep +
+            '":"1.0.0","react":"18.0.0"}}\n')
+    assert text.index('"' + dep + '"') == key_start
+    with open(path, "w", encoding="ascii") as f:
+        f.write(text)
+# 4000: the complete entry is before the first 4095-byte chunk boundary.
+manifest(os.path.join(root, "control", "package.json"), 4000)
+# 4086: the key ends in the first chunk but its colon starts in the second.
+manifest(os.path.join(root, "colon", "package.json"), 4086)
+# 4092/8187: the key itself straddles the first/second chunk boundary.
+manifest(os.path.join(root, "first", "package.json"), 4092)
+manifest(os.path.join(root, "second", "package.json"), 8187)
+# Same boundary shape, but the dependency is the correctly spelled package.
+manifest(os.path.join(root, "benign", "package.json"), 4092, "lodash")
+# JSON permits arbitrary insignificant whitespace before a key. Keep enough
+# whitespace here that neither the comma nor object brace is inside the rewind
+# window; the whitespace immediately before the key must still realign it.
+pre = (pre1 + "x" * 100 + pre2)
+pad = 4092 - len(pre)
+text = (pre + " " * pad + '"lodashh":"1.0.0","react":"18.0.0"}}\n')
+assert text.index('"lodashh"') == 4092
+with open(os.path.join(root, "whitespace", "package.json"), "w", encoding="ascii") as f:
+    f.write(text)
+PYEOF
+./hlse_core package --manifest "$P154_DIR/control/package.json" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p154: control dependency inside one manifest chunk is detected" "1" "$rc"
+./hlse_core package --manifest "$P154_DIR/colon/package.json" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p154: dependency whose colon crosses a manifest chunk is detected" "1" "$rc"
+./hlse_core package --manifest "$P154_DIR/first/package.json" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p154: dependency key crossing the first manifest chunk is detected" "1" "$rc"
+./hlse_core package --manifest "$P154_DIR/second/package.json" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p154: dependency key crossing the second manifest chunk is detected" "1" "$rc"
+./hlse_core package --manifest "$P154_DIR/whitespace/package.json" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p154: dependency after long valid whitespace is detected" "1" "$rc"
+./hlse_core --json package --manifest "$P154_DIR/first/package.json" \
+    >"$P154_DIR/first.json" 2>/dev/null && rc=0 || rc=$?
+python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1]) if x.strip()]; s=[d for d in rows if d.get("kind") == "manifest_summary"]; assert s and s[0]["packages_checked"] == 2 and s[0]["threats"] == 1, rows' "$P154_DIR/first.json" \
+    && check "p154: boundary manifest summary counts both packages and the threat" "0" "0" \
+    || check "p154: boundary manifest summary counts both packages and the threat" "0" "1"
+./hlse_core package --manifest "$P154_DIR/benign/package.json" >/dev/null 2>&1 && rc=0 || rc=$?
+check "p154: benign exact dependency at the chunk boundary stays clean" "0" "$rc"
+P154_BENIGN=$(./hlse_core package --manifest "$P154_DIR/benign/package.json" 2>/dev/null || true)
+echo "$P154_BENIGN" | grep -q "(2 packages checked, 0 typosquat risks)" \
+    && check "p154: benign boundary manifest really checks both packages" "0" "0" \
+    || check "p154: benign boundary manifest really checks both packages" "0" "1"
+rm -rf "$P154_DIR"
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""

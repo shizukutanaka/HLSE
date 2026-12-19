@@ -59,6 +59,44 @@ scan_chunk_separator(unsigned char c) {
            c == '>';
 }
 
+/* JSON dependency entries begin after an object opening brace or a comma,
+ * optionally across horizontal whitespace. Unlike scan's token-preserving
+ * set, quotes must stay with the following key, so they are not separators.
+ * CR/LF are excluded: they end physical lines rather than being a safe place
+ * to split the reader's view of one long line. */
+static int
+manifest_chunk_separator(unsigned char c) {
+    return c == ' ' || c == '\t' || c == ',' || c == '{';
+}
+
+/* Realign an overlong fgets chunk at the last nearby separator. Returns the
+ * number of bytes to consume from line. The file position is moved back so
+ * the next read starts immediately after that separator. */
+static size_t
+chunk_realign_len(FILE *fp, char *line, size_t cap,
+                  int (*separator)(unsigned char)) {
+    size_t line_len = strlen(line);
+    if (line_len == cap - 1u && line[line_len - 1u] != '\n') {
+        size_t min_pos = line_len > 512u ? line_len - 512u : 0u;
+        size_t cut = line_len;
+        size_t pos = line_len - 1u;
+        for (;;) {
+            if (pos + 1u < line_len && separator((unsigned char)line[pos])) {
+                cut = pos + 1u;
+                break;
+            }
+            if (pos == min_pos) break;
+            pos--;
+        }
+        if (cut < line_len &&
+            fseeko(fp, -(off_t)(line_len - cut), SEEK_CUR) == 0) {
+            line[cut] = '\0';
+            line_len = cut;
+        }
+    }
+    return line_len;
+}
+
 /* ───────────────── blast-radius / asset-class correlation ─────────────────
  * A leaked credential's danger is not its count but what the *set* of leaked
  * credentials collectively unlocks. We bucket each secret-finding type into a
@@ -2566,36 +2604,15 @@ cmd_scan(int argc, char **argv, int idx, const CliOpts *o) {
                         const size_t SCAN_BUDGET = 8u * 1024u * 1024u;
                         while (scanned_bytes < SCAN_BUDGET &&
                                fgets(line, sizeof(line), fp)) {
-                            size_t line_len = strlen(line);
                             /* A full chunk without a newline is a fragment of
                              * one physical line, not a line. Rewind to the
                              * last separator in its trailing window when one
                              * exists so the next chunk starts at a token
                              * boundary; otherwise a credential split at byte
                              * 4095 is scanned as two harmless half-strings. */
-                            if (line_len == sizeof(line) - 1u &&
-                                line[line_len - 1u] != '\n') {
-                                size_t min_pos = line_len > 512u
-                                    ? line_len - 512u : 0u;
-                                size_t cut = line_len;
-                                size_t pos = line_len - 1u;
-                                for (;;) {
-                                    if (pos + 1u < line_len &&
-                                        scan_chunk_separator(
-                                            (unsigned char)line[pos])) {
-                                        cut = pos + 1u;
-                                        break;
-                                    }
-                                    if (pos == min_pos) break;
-                                    pos--;
-                                }
-                                if (cut < line_len &&
-                                    fseeko(fp, -(off_t)(line_len - cut),
-                                           SEEK_CUR) == 0) {
-                                    line[cut] = '\0';
-                                    line_len = cut;
-                                }
-                            }
+                            size_t line_len =
+                                chunk_realign_len(fp, line, sizeof(line),
+                                                  scan_chunk_separator);
                             if (at_bol) lineno++;
                             at_bol = line_len > 0u &&
                                 line[line_len - 1u] == '\n';
@@ -2949,7 +2966,7 @@ cmd_package(int argc, char **argv, int idx, const CliOpts *o) {
         FILE *mf;
         char line[4096];
         int in_deps = 0, checked = 0, threats = 0, gate_hits = 0;
-        int max_score = 0, lineno = 0;
+        int max_score = 0, lineno = 0, at_bol = 1;
         if (argc < idx + 3) {
             fprintf(stderr, "Usage: %s package --manifest <file> [eco]\n",
                     argv[0]);
@@ -2972,7 +2989,22 @@ cmd_package(int argc, char **argv, int idx, const CliOpts *o) {
             char name[128];
             const char *cursor = line;
             int is_npm = (strcmp(eco, "npm") == 0);
-            lineno++;
+            size_t line_len;
+            if (is_npm) {
+                /* Compact JSON is valid as one physical line, and every
+                 * dependency key follows '{' or ','. Realigning there keeps a
+                 * key/colon split across the fixed read chunk visible to the
+                 * heuristic parser. Line-oriented formats are left untouched:
+                 * treating a realigned continuation as a fresh requirements
+                 * line could mistake comment or marker text for a package. */
+                line_len = chunk_realign_len(mf, line, sizeof(line),
+                                             manifest_chunk_separator);
+                if (at_bol) lineno++;
+                at_bol = line_len > 0u && line[line_len - 1u] == '\n';
+            } else {
+                line_len = strlen(line);
+                lineno++;
+            }
             /* npm: a line may hold several "name":"ver" pairs (compact
              * object form), so drain the cursor. pip: one name per line. */
             for (;;) {
