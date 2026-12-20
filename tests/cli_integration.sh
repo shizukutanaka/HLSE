@@ -667,6 +667,73 @@ check "fail-on: empty value → exit 2" "2" "$rc"
 printf '%s' "$FO_ERR" | grep -q -- "--fail-on expects" \
     && check "fail-on: empty value explains the usage error" "0" "0" \
     || check "fail-on: empty value explains the usage error" "0" "1"
+
+# ─── value-taking options require a value ─────────────────────────────
+# A separated value is mandatory. Without this check a trailing option was
+# left in argv and then scanned as data (or ignored behind a real input),
+# so a CI typo could produce a successful run that never applied the option.
+for MV_FLAG in --fail-on --from --baseline --log-file --patterns; do
+    rc=0; ./hlse_core "$MV_FLAG" >/dev/null 2>&1 || rc=$?
+    check "argv: lone $MV_FLAG is a usage error" "2" "$rc"
+    rc=0; ./hlse_core https://github.com "$MV_FLAG" >/dev/null 2>&1 || rc=$?
+    check "argv: trailing $MV_FLAG is a usage error" "2" "$rc"
+done
+rc=0; ./hlse_core package --manifest >/dev/null 2>&1 || rc=$?
+check "argv: package --manifest requires a value" "2" "$rc"
+rc=0; ./hlse_core package --manifest --sarif >/dev/null 2>&1 || rc=$?
+check "argv: package --manifest cannot end after another option" "2" "$rc"
+
+# Do not let an option consume the subcommand it was meant to modify: that
+# previously made `--log-file scan DIR` scan the literal text DIR as a benign
+# string while creating a sink file named `scan`.
+MV_DIR=$(mktemp -d)
+mkdir "$MV_DIR/benign"
+printf 'hello\n' > "$MV_DIR/benign/readme.txt"
+HLSE_BIN="$PWD/hlse_core"
+(
+    cd "$MV_DIR" || exit 99
+    rc=0; "$HLSE_BIN" --log-file scan benign >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && [ ! -e scan ] && exit 0
+    exit 1
+) && check "argv: --log-file cannot consume the scan subcommand" "0" "0" \
+  || check "argv: --log-file cannot consume the scan subcommand" "0" "1"
+(
+    cd "$MV_DIR" || exit 99
+    rc=0; "$HLSE_BIN" --log-file foo >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && [ ! -e foo ] && exit 0
+    exit 1
+) && check "argv: value-only invocation errors without creating the sink" "0" "0" \
+  || check "argv: value-only invocation errors without creating the sink" "0" "1"
+(
+    cd "$MV_DIR" || exit 99
+    rc=0; "$HLSE_BIN" --log-file ./scan scan benign >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] && [ -e scan ] && exit 0
+    exit 1
+) && check "argv: ./scan remains a valid explicit sink path" "0" "0" \
+  || check "argv: ./scan remains a valid explicit sink path" "0" "1"
+rm -f "$MV_DIR/scan"
+(
+    cd "$MV_DIR" || exit 99
+    rc=0; "$HLSE_BIN" --log-file --mbr scan benign >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && [ ! -e ./--mbr ] && exit 0
+    exit 1
+) && check "argv: --log-file cannot consume another option as its value" "0" "0" \
+  || check "argv: --log-file cannot consume another option as its value" "0" "1"
+(
+    cd "$MV_DIR" || exit 99
+    rc=0; "$HLSE_BIN" --log-file --bogus https://github.com >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && [ ! -e ./--bogus ] && exit 0
+    exit 1
+) && check "argv: --log-file cannot consume a misspelt option as its value" "0" "0" \
+  || check "argv: --log-file cannot consume a misspelt option as its value" "0" "1"
+(
+    cd "$MV_DIR" || exit 99
+    rc=0; "$HLSE_BIN" --log-file ./--bogus https://github.com >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] && [ -e ./--bogus ] && exit 0
+    exit 1
+) && check "argv: ./--bogus remains a valid explicit sink path" "0" "0" \
+  || check "argv: ./--bogus remains a valid explicit sink path" "0" "1"
+rm -rf "$MV_DIR"
 # scan honours the gate: an ALERT-tier finding fails only at --fail-on alert.
 FO_DIR=$(mktemp -d)
 printf '<!DOCTYPE html><html><script>x</script></html>' > "$FO_DIR/invoice.pdf"

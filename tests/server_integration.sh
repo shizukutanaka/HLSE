@@ -44,6 +44,33 @@ check_invalid_port "port: wrapped integer spelling → usage error" "$((42949672
 check_invalid_port "port: empty value → usage error" ""
 check_invalid_port "port: sign-only value → usage error" "-"
 
+# Every value-taking server option must reject a missing separated value,
+# including when the next token is another option. `--webroot --host` otherwise
+# starts the daemon with the literal webroot `--host`.
+check_missing_value() {
+  desc="$1"; shift; outf="$(mktemp)"
+  "$SERVER" "$@" >"$outf" 2>&1 &
+  pid=$!
+  ( sleep 0.5; kill -KILL "$pid" 2>/dev/null ) &
+  watchdog=$!
+  wait "$pid" 2>/dev/null; rc=$?
+  kill "$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
+  if [ "$rc" -eq 2 ] && grep -q "requires a value" "$outf"; then
+    pass "$desc"
+  else
+    fail "$desc"
+  fi
+  rm -f "$outf"
+}
+check_missing_value "argv: terminal --host is a usage error" --host
+check_missing_value "argv: terminal --port is a usage error" --port
+check_missing_value "argv: terminal --webroot is a usage error" --webroot
+check_missing_value "argv: --webroot cannot consume --host" --webroot --host
+check_missing_value "argv: --webroot cannot consume --port" --webroot --port
+check_missing_value "argv: --webroot cannot consume a misspelt option" --webroot --bogus
+check_missing_value "argv: --webroot empty value is a usage error" --webroot ""
+
 "$SERVER" --port "$PORT" --webroot "$WEBROOT" >/tmp/hlse_srv_it.log 2>&1 &
 SRV=$!
 trap 'kill "$SRV" 2>/dev/null' EXIT

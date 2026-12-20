@@ -2562,6 +2562,48 @@ argv_remove(char **argv, int *argc, int *argc_flags, int i, int n) {
 }
 
 
+/* Value-taking options use one fail-closed argv convention: the separated
+ * value must exist inside the option-scanning region, and it may not be
+ * option-shaped. The lexical leading-dash test is deliberately broader than
+ * a list of known spellings: a misspelt option must not become a sink path
+ * simply because no table entry recognized it. A path value also may not be
+ * a bare subcommand keyword. That matters because global options are accepted
+ * anywhere: without it, `--log-file scan DIR` consumes `scan` as the sink
+ * path and then scans the literal text `DIR` instead of the directory. A
+ * genuine file whose name collides can still be passed as `./scan` (or
+ * `./--name`). */
+static int
+cli_option_takes_value(const char *s) {
+    return strcmp(s, "--fail-on") == 0 || strcmp(s, "--from") == 0 ||
+           strcmp(s, "--baseline") == 0 || strcmp(s, "--log-file") == 0 ||
+           strcmp(s, "--patterns") == 0;
+}
+
+static int
+cli_option_takes_path_value(const char *s) {
+    return strcmp(s, "--baseline") == 0 || strcmp(s, "--log-file") == 0 ||
+           strcmp(s, "--patterns") == 0;
+}
+
+static int
+cli_is_command_name(const char *s) {
+    static const char *const names[] = {
+        "scan", "protect", "esp", "package", "paste", "network",
+        "secret", "email", "clipboard", "file", "audit", "text",
+    };
+    size_t i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strcmp(s, names[i]) == 0) return 1;
+    return 0;
+}
+
+static int
+cli_missing_option_value(const char *opt, const char *value) {
+    if (value[0] == '-' && value[1] != '\0') return 1;
+    return cli_option_takes_path_value(opt) && cli_is_command_name(value);
+}
+
+
 /* The CLI flags every subcommand handler needs. Passing three ints beats
  * either global state or a long parameter list, and makes it explicit
  * which handlers actually care about output format. */
@@ -4701,6 +4743,20 @@ main(int argc, char **argv) {
         if (argc_flags > argc) argc_flags = argc;
     }
 
+    /* Validate every value-taking option before any removal pass. Doing this
+     * in argv order avoids the older ordering artifact where a later option
+     * was removed first and the missing value then silently became `scan`. */
+    {
+        int i;
+        for (i = 1; i < argc_flags; i++) {
+            if (cli_option_takes_value(argv[i]) &&
+                (i + 1 >= argc_flags || cli_missing_option_value(argv[i], argv[i + 1]))) {
+                fprintf(stderr, "Error: %s requires a value\n", argv[i]);
+                return 2;
+            }
+        }
+    }
+
     /* Boolean global flags: one table, one pass. These were six separate
      * scan loops that differed only in the flag name and the variable set,
      * each restating the argv-shifting logic. Adding a flag is now a row. */
@@ -4826,6 +4882,14 @@ main(int argc, char **argv) {
                 break;
             }
         }
+    }
+
+    /* Removing options must never leave a stale argv spelling to be scanned
+     * as input. Once every requested option is gone, there is no operand or
+     * mode left to execute. */
+    if (argc <= idx) {
+        fprintf(stderr, "Nothing to scan. Pass a URL or message.\n");
+        return 2;
     }
 
     /* Load the baseline file now that flags are parsed. A missing/unreadable

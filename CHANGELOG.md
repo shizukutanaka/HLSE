@@ -5,6 +5,20 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **Value-taking CLI/server options now fail closed when their separated
+  value is missing.** A trailing global option such as `--fail-on` was left
+  in argv and either scanned as literal text or silently ignored behind a
+  real input; `--log-file scan DIR` could consume the `scan` subcommand as
+  the sink path and then grade `DIR` as an ordinary string; and
+  `hlse-server --webroot --host` started with the literal webroot `--host`.
+  `hlse_core` validates `--fail-on`, `--from`, `--baseline`, `--log-file`,
+  and `--patterns` before removal passes, rejecting absent, option-shaped,
+  or subcommand-shaped path values (explicit paths such as `./scan` and
+  `./--name` remain valid), and reports option-only invocations instead of
+  scanning stale argv spellings. `hlse-server` applies the same missing-value
+  rule to `--host`, `--port`, and `--webroot` (including an empty webroot
+  string, which previously started the daemon). +18 CLI integration and
+  +7 server integration cases.
 - **`package --manifest` no longer applies the requirements.txt parser to
   Cargo and Ruby manifests.** Cargo.toml package metadata (including the
   package's own name) was counted as a dependency while real dependency keys
