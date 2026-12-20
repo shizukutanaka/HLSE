@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "../hlse_util.h"
+#include "../hlse_core_internal.h"
 
 static int total = 0, passed = 0, failed = 0;
 
@@ -417,6 +418,73 @@ static void test_sanitize_terminal_null_empty(void) {
     CHECK(e[0] == '\0', "empty changed");
 }
 
+static void test_parse_long_range_boundaries(void) {
+    long v = -1;
+    TEST("parse_long_range: boundary values 0 and 100 accepted");
+    CHECK(hlse_parse_long_range("0", 0, 100, &v) && v == 0 &&
+          hlse_parse_long_range("100", 0, 100, &v) && v == 100,
+          "boundaries must parse");
+}
+
+static void test_parse_long_range_port_boundaries(void) {
+    long v = -1;
+    TEST("parse_long_range: port boundary values 1 and 65535 accepted");
+    CHECK(hlse_parse_long_range("1", 1, 65535, &v) && v == 1 &&
+          hlse_parse_long_range("65535", 1, 65535, &v) && v == 65535,
+          "port boundaries must parse");
+}
+
+static void test_parse_long_range_strtol_forms(void) {
+    long v = -1;
+    TEST("parse_long_range: strtol sign/leading-space forms unchanged");
+    CHECK(hlse_parse_long_range("+60", 0, 100, &v) && v == 60 &&
+          hlse_parse_long_range(" 60", 0, 100, &v) && v == 60,
+          "existing strtol forms must remain accepted");
+}
+
+static void test_parse_long_range_empty_sign(void) {
+    long v = 77;
+    TEST("parse_long_range: empty and sign-only input rejected");
+    CHECK(!hlse_parse_long_range("", 0, 100, &v) &&
+          !hlse_parse_long_range("-", 0, 100, &v) &&
+          !hlse_parse_long_range("+", 0, 100, &v) && v == 77,
+          "empty/sign-only must reject without writing");
+}
+
+static void test_parse_long_range_trailing_garbage(void) {
+    long v = 77;
+    TEST("parse_long_range: trailing garbage/whitespace rejected");
+    CHECK(!hlse_parse_long_range("60x", 0, 100, &v) &&
+          !hlse_parse_long_range("60 ", 0, 100, &v) &&
+          !hlse_parse_long_range("60.0", 0, 100, &v) &&
+          !hlse_parse_long_range("0x3c", 0, 100, &v) && v == 77,
+          "suffixes must reject without writing");
+}
+
+static void test_parse_long_range_out_of_range(void) {
+    long v = 77;
+    TEST("parse_long_range: outside caller range rejected");
+    CHECK(!hlse_parse_long_range("-1", 0, 100, &v) &&
+          !hlse_parse_long_range("101", 0, 100, &v) && v == 77,
+          "out-of-range must reject without writing");
+}
+
+static void test_parse_long_range_erange(void) {
+    long v = 77;
+    TEST("parse_long_range: strtol ERANGE rejected");
+    CHECK(!hlse_parse_long_range("999999999999999999999999999999999999", 0, 100, &v) &&
+          !hlse_parse_long_range("-999999999999999999999999999999999999", 0, 100, &v) &&
+          v == 77,
+          "ERANGE must reject without writing");
+}
+
+static void test_parse_long_range_int_wrap_spelling(void) {
+    long v = 77;
+    TEST("parse_long_range: integer-wrap spelling rejected by caller range");
+    CHECK(!hlse_parse_long_range("4294985477", 1, 65535, &v) && v == 77,
+          "wrap spelling must not become a small port");
+}
+
 int main(void) {
     printf("HLSE Util — Shared Utility Tests\n");
     printf("══════════════════════════════════════\n\n");
@@ -483,6 +551,16 @@ int main(void) {
     test_sanitize_terminal_control();
     test_sanitize_terminal_printable();
     test_sanitize_terminal_null_empty();
+
+    printf("\nStrict numeric parsing:\n");
+    test_parse_long_range_boundaries();
+    test_parse_long_range_port_boundaries();
+    test_parse_long_range_strtol_forms();
+    test_parse_long_range_empty_sign();
+    test_parse_long_range_trailing_garbage();
+    test_parse_long_range_out_of_range();
+    test_parse_long_range_erange();
+    test_parse_long_range_int_wrap_spelling();
 
     printf("\n══════════════════════════════════════\n");
     printf("Util tests: %d/%d passed", passed, total);

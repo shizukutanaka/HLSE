@@ -879,19 +879,6 @@ patterns_next_token(const char **pp, char *out, size_t outcap) {
 }
 
 static int
-patterns_parse_long(const char *token, long min, long max, long *out) {
-    char *end = NULL;
-    long value;
-    errno = 0;
-    value = strtol(token, &end, 10);
-    if (errno == ERANGE || end == token || *end != '\0' ||
-        value < min || value > max)
-        return 0;
-    *out = value;
-    return 1;
-}
-
-static int
 patterns_load_secret_line(const char *path, int lineno, const char *rest) {
     char prefix[32], min_token[32], charset_name[16], score_token[32];
     char label[256];
@@ -906,13 +893,13 @@ patterns_load_secret_line(const char *path, int lineno, const char *rest) {
                 "skipped\n", path, lineno);
         return 0;
     }
-    if (!patterns_parse_long(min_token, 1, INT_MAX, &min_suffix)) {
+    if (!hlse_parse_long_range(min_token, 1, INT_MAX, &min_suffix)) {
         fprintf(stderr, "hlse: warning: %s:%d: invalid min_suffix '%s' "
                 "(expected 1..%d), skipped\n",
                 path, lineno, min_token, INT_MAX);
         return 0;
     }
-    if (!patterns_parse_long(score_token, 0, 100, &score)) {
+    if (!hlse_parse_long_range(score_token, 0, 100, &score)) {
         fprintf(stderr, "hlse: warning: %s:%d: invalid score '%s' "
                 "(expected 0..100), skipped\n",
                 path, lineno, score_token);
@@ -4759,7 +4746,7 @@ main(int argc, char **argv) {
                 else {
                     /* Accept a bare numeric threshold (0..100) too. */
                     long n;
-                    if (patterns_parse_long(t, 0, 100, &n))
+                    if (hlse_parse_long_range(t, 0, 100, &n))
                         g_fail_threshold = (int)n;
                     else {
                         fprintf(stderr, "Error: --fail-on expects "

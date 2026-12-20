@@ -79,6 +79,7 @@
 #include "hlse_core.h"
 #include "hlse_secrets.h"
 #include "hlse_file.h"
+#include "hlse_core_internal.h"
 
 #define HLSE_SERVER_VERSION "1.1.0"
 
@@ -715,7 +716,15 @@ main(int argc, char **argv) {
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
-        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            const char *port_text = argv[++i];
+            long n;
+            if (!hlse_parse_long_range(port_text, 1, 65535, &n)) {
+                fprintf(stderr, "invalid port\n");
+                return 2;
+            }
+            port = (int)n;
+        }
         else if (strcmp(argv[i], "--webroot") == 0 && i + 1 < argc) g_webroot = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", argv[i]); usage(argv[0]); return 2; }

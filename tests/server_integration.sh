@@ -19,6 +19,31 @@ check() { # desc  haystack  needle
 
 [ -x "$SERVER" ] || { echo "SKIP: $SERVER not built (run 'make server')"; exit 0; }
 
+# Port arguments are numeric input to the process, not prefixes of one: suffix
+# garbage and integer-wrap spellings must be rejected before the socket is opened.
+check_invalid_port() {
+  desc="$1"; val="$2"; outf="$(mktemp)"
+  "$SERVER" --port "$val" --webroot "$WEBROOT" >"$outf" 2>&1 &
+  pid=$!
+  ( sleep 0.5; kill -KILL "$pid" 2>/dev/null ) &
+  watchdog=$!
+  wait "$pid" 2>/dev/null; rc=$?
+  kill "$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
+  if [ "$rc" -eq 2 ] && grep -q "invalid port" "$outf"; then
+    pass "$desc"
+  else
+    fail "$desc"
+  fi
+  rm -f "$outf"
+}
+
+BADPORT=$((PORT + 1000))
+check_invalid_port "port: trailing garbage → usage error" "${BADPORT}x"
+check_invalid_port "port: wrapped integer spelling → usage error" "$((4294967296 + BADPORT))"
+check_invalid_port "port: empty value → usage error" ""
+check_invalid_port "port: sign-only value → usage error" "-"
+
 "$SERVER" --port "$PORT" --webroot "$WEBROOT" >/tmp/hlse_srv_it.log 2>&1 &
 SRV=$!
 trap 'kill "$SRV" 2>/dev/null' EXIT

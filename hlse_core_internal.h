@@ -1,6 +1,6 @@
-/* hlse_core_internal.h -- engine internals shared between hlse_core.c and
- * hlse_cli.c. NOT part of the public API (that is hlse_core.h): nothing here is
- * stable, and library users must not include it. */
+/* hlse_core_internal.h -- internals shared by the engine and product binaries.
+ * NOT part of the public API (that is hlse_core.h): nothing here is stable,
+ * and library users must not include it. */
 #ifndef HLSE_CORE_INTERNAL_H
 #define HLSE_CORE_INTERNAL_H
 
@@ -16,5 +16,13 @@
 __attribute__((visibility("hidden")))
 #endif
 Verdict check_url(const char *raw_url);
+
+/* Strict decimal parser shared by command-line numeric options and config
+ * values: no prefix-only acceptance, no silent integer truncation, and no
+ * out-of-range result. Leading whitespace/sign handling is strtol's. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+int hlse_parse_long_range(const char *token, long min, long max, long *out);
 
 #endif /* HLSE_CORE_INTERNAL_H */
