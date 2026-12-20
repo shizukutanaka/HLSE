@@ -39,6 +39,7 @@
  *
  * Security posture:
  *   - Binds to 127.0.0.1 by default (loopback only).
+ *   - Request header block capped (MAX_HEADER); oversized -> 431.
  *   - Request body capped (MAX_BODY); oversized -> 413.
  *   - Static files served ONLY via a fixed 3-route allowlist -- the request
  *     path is never concatenated into a filesystem path, so directory
@@ -535,7 +536,8 @@ enum {
     REQ_BAD_CONTENT_LENGTH = -3,
     REQ_INCOMPLETE_BODY = -4,
     REQ_BAD_TRANSFER_ENCODING = -5,
-    REQ_UNSUPPORTED_TRANSFER_ENCODING = -6
+    REQ_UNSUPPORTED_TRANSFER_ENCODING = -6,
+    REQ_HEADER_TOO_LARGE = -7
 };
 
 /* RFC 9110 token characters, restricted to ASCII so the result is independent
@@ -948,17 +950,22 @@ scan_content_length(const char *buf, size_t header_end, size_t *out) {
 
 /* Read one request (headers + the exact optional body) into buf. Returns
  * total bytes in the message, or negative on error/oversize/invalid framing.
- * Transfer-Encoding is resolved first because it overrides Content-Length:
- * a single final chunked coding is decoded, other codings are explicit
- * errors. Without Transfer-Encoding, reads are limited to the declared body
- * length; bytes already coalesced past that boundary are cut off before
- * dispatch so the parsed body can never be longer than Content-Length. With
- * neither framing field the request has no body, as HTTP framing specifies. */
+ * The header block is capped independently at MAX_HEADER bytes through its
+ * terminating CRLFCRLF: without that separate ceiling the sum cap for header
+ * plus body would let an unfinished or overlarge header occupy MAX_REQUEST
+ * bytes and then be dispatched as if it were complete. Transfer-Encoding is
+ * resolved first because it overrides Content-Length: a single final chunked
+ * coding is decoded, other codings are explicit errors. Without
+ * Transfer-Encoding, reads are limited to the declared body length; bytes
+ * already coalesced past that boundary are cut off before dispatch so the
+ * parsed body can never be longer than Content-Length. With neither framing
+ * field the request has no body, as HTTP framing specifies. */
 static int
 read_request(int fd, char *buf, size_t cap) {
     size_t total = 0;
     size_t header_end = 0;
     size_t content_length = 0;
+    size_t header_limit = (size_t)MAX_HEADER;
     int have_headers = 0;
 
     while (total < cap - 1) {
@@ -971,6 +978,11 @@ read_request(int fd, char *buf, size_t cap) {
             if (body_have >= content_length) break;
             remaining = content_length - body_have;
             if (remaining < want) want = remaining;
+        } else {
+            size_t header_remaining;
+            if (total >= header_limit) return REQ_HEADER_TOO_LARGE;
+            header_remaining = header_limit - total;
+            if (want > header_remaining) want = header_remaining;
         }
 
         n = read(fd, buf + total, want);
@@ -987,8 +999,9 @@ read_request(int fd, char *buf, size_t cap) {
             char *sep = strstr(buf, "\r\n\r\n");
             if (sep) {
                 int te_status;
-                have_headers = 1;
                 header_end = (size_t)(sep - buf) + 4;
+                if (header_end > header_limit) return REQ_HEADER_TOO_LARGE;
+                have_headers = 1;
                 te_status = scan_transfer_encoding(buf, header_end);
                 if (te_status == REQ_BAD_TRANSFER_ENCODING) return REQ_BAD_TRANSFER_ENCODING;
                 if (te_status == REQ_UNSUPPORTED_TRANSFER_ENCODING) return REQ_UNSUPPORTED_TRANSFER_ENCODING;
@@ -1004,6 +1017,8 @@ read_request(int fd, char *buf, size_t cap) {
                     if (cl_status < 0) return REQ_BAD_CONTENT_LENGTH;
                     if (cl_status > 0) return REQ_TOO_LARGE;
                 }
+            } else if (total >= header_limit) {
+                return REQ_HEADER_TOO_LARGE;
             }
         }
         if (have_headers) {
@@ -1035,6 +1050,15 @@ handle_connection(ConnCtx *cx) {
 
     total = read_request(cx->fd, buf, MAX_REQUEST + 1);
     if (total == REQ_TOO_LARGE) { send_error(cx, 413, "Payload Too Large", "request body exceeds limit"); free(buf); return; }
+    if (total == REQ_HEADER_TOO_LARGE) {
+        send_error(cx, 431, "Request Header Fields Too Large", "request headers exceed limit");
+        /* Half-close before the final close: unread over-limit input would
+         * otherwise make close(2) reset the connection and can destroy the
+         * explicit rejection before the client reads it. The read side is
+         * still not drained, so the cap remains a hard input bound. */
+        shutdown(cx->fd, SHUT_WR);
+        free(buf); return;
+    }
     if (total == REQ_BAD_CONTENT_LENGTH) { send_error(cx, 400, "Bad Request", "invalid Content-Length"); free(buf); return; }
     if (total == REQ_BAD_TRANSFER_ENCODING) { send_error(cx, 400, "Bad Request", "invalid Transfer-Encoding"); free(buf); return; }
     if (total == REQ_UNSUPPORTED_TRANSFER_ENCODING) { send_error(cx, 501, "Not Implemented", "unsupported Transfer-Encoding"); free(buf); return; }

@@ -137,6 +137,14 @@ elif mode == 'xcl':
     lines = [b'X-Content-Length: 1\r\n']
 elif mode == 'none':
     lines = []
+elif mode in ('header-exact-cap', 'header-over-one'):
+    lines = [b'Content-Length: ' + length + b'\r\n', b'X-Pad: \r\n']
+elif mode == 'header-over-many':
+    lines = [b'Content-Length: ' + length + b'\r\n'] + [
+        (b'X-H%03d: ' % i) + b'a' * 32 + b'\r\n' for i in range(220)
+    ]
+elif mode == 'header-open-over':
+    lines = []
 elif mode == 'te-chunked':
     lines = [b'Transfer-Encoding: chunked\r\n']
     payload = chunked
@@ -184,6 +192,21 @@ else:
 wire = (b'POST /api/v1/scan/url HTTP/1.1\r\n'
         b'Host: 127.0.0.1\r\n' + b''.join(lines) +
         b'Connection: close\r\n\r\n' + payload)
+if mode in ('header-exact-cap', 'header-over-one'):
+    header_len = wire.index(b'\r\n\r\n') + 4
+    target = 8192 if mode == 'header-exact-cap' else 8193
+    pad = target - header_len
+    if pad < 0:
+        raise SystemExit('header boundary fixture is already over target')
+    marker = b'X-Pad: \r\n'
+    pos = wire.index(marker) + len(b'X-Pad: ')
+    wire = wire[:pos] + b'a' * pad + wire[pos:]
+elif mode == 'header-open-over':
+    # No header terminator and no EOF: the server must reject at its header
+    # ceiling rather than continuing to consume the open stream silently.
+    wire = (b'POST /api/v1/scan/url HTTP/1.1\r\n'
+            b'Host: 127.0.0.1\r\n'
+            b'X-Pad: ' + b'a' * 9000)
 s = socket.create_connection(('127.0.0.1', port), timeout=3)
 if mode == 'te-live-chunked':
     header_end = wire.index(b'\r\n\r\n') + 4
@@ -197,6 +220,10 @@ if mode == 'te-live-chunked':
             time.sleep(0.05)
     except BrokenPipeError:
         pass
+elif mode == 'header-open-over':
+    s.sendall(wire)
+    # Deliberately keep the write side open: a correct header-size limiter
+    # must answer as soon as MAX_HEADER is exceeded, not wait for EOF.
 else:
     s.sendall(wire)
     s.shutdown(socket.SHUT_WR)
@@ -242,6 +269,14 @@ check "oversize 413" \
 check "dashboard served" "$(curl -s $B/)" '<title>HLSE'
 check "static css" "$(curl -s -o /dev/null -w '%{http_code}' $B/style.css)" '200'
 check "security header" "$(curl -s -D - -o /dev/null $B/api/v1/health)" 'Content-Security-Policy'
+check "request header at exact cap accepted" \
+  "$(raw_post header-exact-cap)" '200 {"kind":"url"'
+check "request header one byte over cap rejected" \
+  "$(raw_post header-over-one)" '431 {"error":"request headers exceed limit"}'
+check "many request header lines over cap rejected" \
+  "$(raw_post header-over-many)" '431 {"error":"request headers exceed limit"}'
+check "unterminated over-cap header rejected before EOF" \
+  "$(raw_post header-open-over)" '431 {"error":"request headers exceed limit"}'
 check "content-length exact positive" \
   "$(raw_post exact)" '200 {"kind":"url"'
 check "content-length outer OWS positive" \
