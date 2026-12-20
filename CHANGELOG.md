@@ -5,6 +5,19 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` early rejections now survive ordinary connection-close races.**
+  Requests rejected before their input was consumed — including an over-cap
+  header, malformed request/field grammar, invalid `Host`, or oversized body —
+  could leave unread bytes on the socket. Closing in that state can reset the
+  connection; a client descheduled between `send(2)` and its own half-close
+  could then fail with `ENOTCONN`/`ECONNRESET` even though the server had
+  written the correct rejection. Responses are unchanged, but early-error
+  paths now half-close the write side and discard remaining input before the
+  final close. The discard is capped at one maximum-size request and by short
+  quiet/total deadlines, so a client that keeps streaming or holds its write
+  side open cannot occupy a connection thread indefinitely. +3 server unit
+  and +3 server integration cases, plus a repeatable close-race measurement
+  probe under `tests/earlyclose_probe.py`.
 - **`hlse-server` now enforces HTTP Host semantics instead of silently
   accepting missing, duplicate, or malformed fields.** HTTP/1.1 requests
   without `Host`, requests with more than one `Host` field line, and values
