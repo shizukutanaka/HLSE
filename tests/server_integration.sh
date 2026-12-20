@@ -113,6 +113,20 @@ check "dashboard served" "$(curl -s $B/)" '<title>HLSE'
 check "static css" "$(curl -s -o /dev/null -w '%{http_code}' $B/style.css)" '200'
 check "security header" "$(curl -s -D - -o /dev/null $B/api/v1/health)" 'Content-Security-Policy'
 
+sigterm_flag="$(mktemp)"
+( sleep 5; if kill -0 "$SRV" 2>/dev/null; then echo timeout >"$sigterm_flag"; kill -KILL "$SRV" 2>/dev/null; fi ) &
+sigterm_watchdog=$!
+kill -TERM "$SRV" 2>/dev/null
+wait "$SRV" 2>/dev/null; sigterm_rc=$?
+kill "$sigterm_watchdog" 2>/dev/null
+wait "$sigterm_watchdog" 2>/dev/null
+if [ ! -s "$sigterm_flag" ] && [ "$sigterm_rc" -eq 0 ]; then
+  pass "SIGTERM stops an idle server within 5s"
+else
+  fail "SIGTERM stops an idle server within 5s"
+fi
+rm -f "$sigterm_flag"
+
 echo "════════════════════════════════════════"
 echo "Integration: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

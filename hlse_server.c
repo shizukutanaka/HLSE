@@ -75,6 +75,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <poll.h>
 
 #include "hlse_core.h"
 #include "hlse_secrets.h"
@@ -99,13 +100,25 @@
 #endif
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_stop_write_fd = -1;
 static const char *g_webroot = HLSE_DEFAULT_WEBROOT;
 
 /* Active-connection counter, adjusted with GCC/Clang atomic builtins so the
  * accept loop and every connection thread can update it without a mutex. */
 static volatile int g_active_conns = 0;
 
-static void on_signal(int sig) { (void)sig; g_stop = 1; }
+static void
+on_signal(int sig) {
+    int saved_errno = errno;
+    ssize_t written;
+    (void)sig;
+    g_stop = 1;
+    if (g_stop_write_fd >= 0) {
+        written = write((int)g_stop_write_fd, "x", 1);
+        (void)written;
+    }
+    errno = saved_errno;
+}
 
 /* --------------------------- per-IP rate limiting --------------------------
  * Defense-in-depth against a single source hammering the API (accidental
@@ -710,7 +723,9 @@ main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     int port = 8080;
     int listen_fd;
+    int stop_pipe[2];
     struct sockaddr_in addr;
+    struct pollfd pfds[2];
     int opt = 1;
     int i;
 
@@ -744,6 +759,18 @@ main(int argc, char **argv) {
     }
     if (port <= 0 || port > 65535) { fprintf(stderr, "invalid port\n"); return 2; }
 
+    if (pipe(stop_pipe) < 0) { perror("pipe"); return 1; }
+    {
+        int flags = fcntl(stop_pipe[1], F_GETFL, 0);
+        if (flags < 0 || fcntl(stop_pipe[1], F_SETFL, flags | O_NONBLOCK) < 0) {
+            perror("fcntl");
+            close(stop_pipe[0]);
+            close(stop_pipe[1]);
+            return 1;
+        }
+    }
+    g_stop_write_fd = stop_pipe[1];
+
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -774,11 +801,27 @@ main(int argc, char **argv) {
            MAX_CONCURRENT, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S);
     fflush(stdout);
 
+    pfds[0].fd = listen_fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    pfds[1].fd = stop_pipe[0];
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+
     while (!g_stop) {
         struct sockaddr_in peer;
         socklen_t peerlen = sizeof(peer);
         char peer_ip[INET_ADDRSTRLEN];
-        int cfd = accept(listen_fd, (struct sockaddr *)&peer, &peerlen);
+        int cfd;
+
+        if (poll(pfds, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            continue;
+        }
+        if ((pfds[1].revents & POLLIN) != 0) break;
+        if ((pfds[0].revents & POLLIN) == 0) continue;
+
+        cfd = accept(listen_fd, (struct sockaddr *)&peer, &peerlen);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             continue;
@@ -856,6 +899,8 @@ main(int argc, char **argv) {
 
     printf("\nShutting down (waiting is not performed for in-flight requests).\n");
     close(listen_fd);
+    close(stop_pipe[0]);
+    close(stop_pipe[1]);
     return 0;
 }
 #endif /* HLSE_SERVER_NO_MAIN */
