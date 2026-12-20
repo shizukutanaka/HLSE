@@ -134,6 +134,58 @@ read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
     return rc;
 }
 
+/* Build a GET wire image of exactly `target` bytes before the body (there is
+ * no body here). When `terminate` is true the final four bytes are the header
+ * terminator, so `target` is also the complete header-block length. */
+static size_t
+build_padded_get(char *wire, size_t cap, size_t target, int terminate) {
+    static const char prefix[] = "GET /api/v1/health HTTP/1.1\r\nX-Pad: ";
+    size_t prefix_len = sizeof(prefix) - 1;
+    size_t suffix_len = terminate ? 4u : 0u;
+    size_t pad;
+
+    if (target < prefix_len + suffix_len || target >= cap) return 0;
+    pad = target - prefix_len - suffix_len;
+    memcpy(wire, prefix, prefix_len);
+    memset(wire + prefix_len, 'a', pad);
+    if (terminate) memcpy(wire + prefix_len + pad, "\r\n\r\n", 4);
+    wire[target] = '\0';
+    return target;
+}
+
+static void t_header_cap_exact_boundary(void) {
+    static char wire[MAX_HEADER + 16];
+    static char buf[MAX_REQUEST + 1];
+    size_t len = build_padded_get(wire, sizeof(wire), (size_t)MAX_HEADER, 1);
+    int rc = read_wire_request(wire, len, buf, sizeof(buf));
+
+    TEST("header cap: exactly MAX_HEADER bytes accepted");
+    if (len == (size_t)MAX_HEADER && rc == (int)len) PASS();
+    else FAIL("a boundary-valid header block was rejected");
+}
+
+static void t_header_cap_over_one_rejected(void) {
+    static char wire[MAX_HEADER + 16];
+    static char buf[MAX_REQUEST + 1];
+    size_t len = build_padded_get(wire, sizeof(wire), (size_t)MAX_HEADER + 1, 1);
+    int rc = read_wire_request(wire, len, buf, sizeof(buf));
+
+    TEST("header cap: MAX_HEADER + 1 rejected");
+    if (len == (size_t)MAX_HEADER + 1 && rc == REQ_HEADER_TOO_LARGE) PASS();
+    else FAIL("an over-cap terminated header block was accepted");
+}
+
+static void t_header_cap_unterminated_rejected(void) {
+    static char wire[MAX_HEADER + 16];
+    static char buf[MAX_REQUEST + 1];
+    size_t len = build_padded_get(wire, sizeof(wire), (size_t)MAX_HEADER, 0);
+    int rc = read_wire_request(wire, len, buf, sizeof(buf));
+
+    TEST("header cap: unterminated input stops at MAX_HEADER");
+    if (len == (size_t)MAX_HEADER && rc == REQ_HEADER_TOO_LARGE) PASS();
+    else FAIL("an unterminated over-cap header was dispatched");
+}
+
 static void t_cl_exact_positive(void) {
     static const char body[] = "{\"url\":\"https://github.com\"}";
     static const char wire[] =
@@ -525,6 +577,9 @@ int main(void) {
     t_json_truncation_safe();
     t_escape_output();
     t_escape_bound();
+    t_header_cap_exact_boundary();
+    t_header_cap_over_one_rejected();
+    t_header_cap_unterminated_rejected();
     t_cl_exact_positive();
     t_cl_ows_positive();
     t_cl_boundary_is_exact();
