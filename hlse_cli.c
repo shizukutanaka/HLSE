@@ -4758,9 +4758,8 @@ main(int argc, char **argv) {
                 else if (strcmp(t, "isolate") == 0) g_fail_threshold = 80;
                 else {
                     /* Accept a bare numeric threshold (0..100) too. */
-                    char *end;
-                    long n = strtol(t, &end, 10);
-                    if (*end == '\0' && n >= 0 && n <= 100)
+                    long n;
+                    if (patterns_parse_long(t, 0, 100, &n))
                         g_fail_threshold = (int)n;
                     else {
                         fprintf(stderr, "Error: --fail-on expects "

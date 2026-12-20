@@ -661,6 +661,12 @@ check "fail-on: --fail-on log fails a BLOCK url → exit 1" "1" "$rc"
 # An invalid tier is a usage error → exit 2.
 rc=0; ./hlse_core --fail-on bogus "x" >/dev/null 2>&1 || rc=$?
 check "fail-on: invalid tier → exit 2" "2" "$rc"
+# An empty value is not a bare numeric zero; it is invalid input → exit 2.
+rc=0; FO_ERR=$(./hlse_core --fail-on "" "x" 2>&1 >/dev/null) || rc=$?
+check "fail-on: empty value → exit 2" "2" "$rc"
+printf '%s' "$FO_ERR" | grep -q -- "--fail-on expects" \
+    && check "fail-on: empty value explains the usage error" "0" "0" \
+    || check "fail-on: empty value explains the usage error" "0" "1"
 # scan honours the gate: an ALERT-tier finding fails only at --fail-on alert.
 FO_DIR=$(mktemp -d)
 printf '<!DOCTYPE html><html><script>x</script></html>' > "$FO_DIR/invoice.pdf"
