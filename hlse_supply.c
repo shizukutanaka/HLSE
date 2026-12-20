@@ -726,69 +726,36 @@ hlse_check_paste(const char *text) {
     return v;
 }
 
-/* Parse the first IPv6 hextet without trusting textual prefixes. This keeps
- * lookalikes such as "fc00x" out of the private-range classification while
- * accepting either hexadecimal case. Returns 1 when a nonempty hextet is
- * followed by ':', and stores its value in *hextet. */
+/* Parse an IPv6 address into its eight 16-bit hextets. inet_pton is a
+ * libc text-conversion function, not a network operation: it performs no
+ * socket, resolver, or other network syscall, so the zero-network invariant
+ * is preserved while malformed input and alternative spellings are handled
+ * by the same well-tested parser the host libc already provides. A nonempty
+ * scope suffix (`%eth0` / `%1`) is stripped before validation because scoped
+ * link-local resolvers are valid resolv.conf input on systems that use them;
+ * the address itself must still parse exactly. */
 static int
-ipv6_first_hextet(const char *ip, unsigned int *hextet) {
-    unsigned int value = 0;
-    int digits = 0;
+ipv6_parse_hextets(const char *ip, unsigned int out[8]) {
+    struct in6_addr addr;
+    char text[128];
+    const char *zone = strchr(ip, '%');
+    const char *parse = ip;
+    int i;
 
-    while (digits < 4) {
-        unsigned char c = (unsigned char)ip[digits];
-        unsigned int nibble;
-
-        if (c >= '0' && c <= '9')
-            nibble = (unsigned int)(c - '0');
-        else if (c >= 'a' && c <= 'f')
-            nibble = (unsigned int)(c - 'a') + 10U;
-        else if (c >= 'A' && c <= 'F')
-            nibble = (unsigned int)(c - 'A') + 10U;
-        else
-            break;
-
-        value = value * 16U + nibble;
-        digits++;
+    if (zone) {
+        size_t len = (size_t)(zone - ip);
+        if (len == 0 || len >= sizeof(text) || zone[1] == '\0' ||
+            strchr(zone + 1, '%') != NULL)
+            return 0;
+        memcpy(text, ip, len);
+        text[len] = '\0';
+        parse = text;
     }
-
-    if (digits == 0 || ip[digits] != ':') return 0;
-    *hextet = value;
-    return 1;
-}
-
-/* Parse the second IPv6 hextet with the same rules as the first: nonempty,
- * hexadecimal in either case, at most four digits, and terminated by ':'.
- * The first parse guarantees that a separator exists, so strchr cannot fail. */
-static int
-ipv6_second_hextet(const char *ip, unsigned int *hextet) {
-    unsigned int first;
-    const char *p;
-    unsigned int value = 0;
-    int digits = 0;
-
-    if (!ipv6_first_hextet(ip, &first)) return 0;
-    p = strchr(ip, ':') + 1;
-
-    while (digits < 4) {
-        unsigned char c = (unsigned char)p[digits];
-        unsigned int nibble;
-
-        if (c >= '0' && c <= '9')
-            nibble = (unsigned int)(c - '0');
-        else if (c >= 'a' && c <= 'f')
-            nibble = (unsigned int)(c - 'a') + 10U;
-        else if (c >= 'A' && c <= 'F')
-            nibble = (unsigned int)(c - 'A') + 10U;
-        else
-            break;
-
-        value = value * 16U + nibble;
-        digits++;
+    if (inet_pton(AF_INET6, parse, &addr) != 1) return 0;
+    for (i = 0; i < 8; i++) {
+        out[i] = ((unsigned int)addr.s6_addr[i * 2] << 8) |
+                 (unsigned int)addr.s6_addr[i * 2 + 1];
     }
-
-    if (digits == 0 || p[digits] != ':') return 0;
-    *hextet = value;
     return 1;
 }
 
@@ -802,176 +769,75 @@ ipv6_second_hextet(const char *ip, unsigned int *hextet) {
  * contiguous, so 0xfe80..0xfeff is exact — 0xff00 and above stay out. */
 static int
 is_ipv6_local_resolver(const char *ip) {
-    unsigned int first;
+    unsigned int h[8];
 
-    if (!ipv6_first_hextet(ip, &first)) return 0;
-    return (first >= 0xfc00U && first <= 0xfdffU) ||
-           (first >= 0xfe80U && first <= 0xfeffU);
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return (h[0] >= 0xfc00U && h[0] <= 0xfdffU) ||
+           (h[0] >= 0xfe80U && h[0] <= 0xfeffU);
 }
 
 /* ORCHID space was 2001:10::/28 (RFC 4843): cryptographic identifiers, not
  * locators. The allocation was deprecated rather than reassigned to ordinary
  * public use, so a resolver in this historic identifier block is not public
  * Internet infrastructure. The first hextet is exactly 0x2001 and the second
- * is 0x0010..0x001f. Parse both numerically so textual lookalikes and
- * malformed partial hextets stay out. */
+ * is 0x0010..0x001f. The whole address must parse, so malformed partial
+ * hextets cannot inherit the exemption. */
 static int
 is_ipv6_orchidv1_resolver(const char *ip) {
-    unsigned int first;
-    unsigned int second;
+    unsigned int h[8];
 
-    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
-    if (!ipv6_second_hextet(ip, &second)) return 0;
-    return second >= 0x0010U && second <= 0x001fU;
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x2001U && h[1] >= 0x0010U && h[1] <= 0x001fU;
 }
 
 /* ORCHIDv2 space is 2001:20::/28 (RFC 7343): cryptographic identifiers, not
  * locators, so it cannot be public Internet infrastructure. The first hextet
- * is exactly 0x2001 and the second is 0x0020..0x002f. Parse both numerically
- * so textual lookalikes and malformed partial hextets stay outside. */
+ * is exactly 0x2001 and the second is 0x0020..0x002f. The whole address must
+ * parse, so malformed partial hextets stay outside. */
 static int
 is_ipv6_orchidv2_resolver(const char *ip) {
-    unsigned int first;
-    unsigned int second;
+    unsigned int h[8];
 
-    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
-    if (!ipv6_second_hextet(ip, &second)) return 0;
-    return second >= 0x0020U && second <= 0x002fU;
-}
-
-/* Scan one IPv6 hextet (1..4 hexadecimal digits in either case) at p, stopping
- * at the first non-hex character or after four digits. Returns the digit count
- * consumed and stores the numeric value in *hextet when non-NULL. */
-static int
-ipv6_scan_hextet(const char *p, unsigned int *hextet) {
-    unsigned int value = 0;
-    int digits = 0;
-
-    while (digits < 4) {
-        unsigned char c = (unsigned char)p[digits];
-        unsigned int nibble;
-
-        if (c >= '0' && c <= '9')
-            nibble = (unsigned int)(c - '0');
-        else if (c >= 'a' && c <= 'f')
-            nibble = (unsigned int)(c - 'a') + 10U;
-        else if (c >= 'A' && c <= 'F')
-            nibble = (unsigned int)(c - 'A') + 10U;
-        else
-            break;
-
-        value = value * 16U + nibble;
-        digits++;
-    }
-
-    if (digits > 0 && hextet) *hextet = value;
-    return digits;
-}
-
-/* Parse the third IPv6 hextet with the same rules as the first two, while also
- * recognizing "::" zero-compression immediately after the second hextet (e.g.
- * "2001:2::1"). When "::" compresses one or more zero groups there, the third
- * hextet is 0x0000 provided the compressed tail is well-formed (at most five
- * remaining hextets and no second "::"). */
-static int
-ipv6_third_hextet(const char *ip, unsigned int *hextet) {
-    unsigned int second;
-    const char *p;
-    unsigned int value = 0;
-    int digits;
-
-    if (!ipv6_second_hextet(ip, &second)) return 0;
-    p = strchr(ip, ':') + 1;
-    p = strchr(p, ':') + 1;
-
-    if (*p == ':') {
-        const char *tail = p + 1;
-        int tail_groups = 0;
-
-        if (*tail == ':') return 0;
-        while (*tail != '\0') {
-            int gdigits = ipv6_scan_hextet(tail, NULL);
-            if (gdigits == 0) return 0;
-            tail_groups++;
-            if (tail_groups > 5) return 0;
-            tail += gdigits;
-            if (*tail == '\0') break;
-            if (*tail != ':') return 0;
-            tail++;
-            if (*tail == '\0' || *tail == ':') return 0;
-        }
-        *hextet = 0U;
-        return 1;
-    }
-
-    digits = ipv6_scan_hextet(p, &value);
-    if (digits == 0 || p[digits] != ':') return 0;
-    *hextet = value;
-    return 1;
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x2001U && h[1] >= 0x0020U && h[1] <= 0x002fU;
 }
 
 /* IPv6 benchmarking space is 2001:2::/48 (RFC 5180; IANA Globally Reachable
  * = False): reserved for device benchmarking like IPv4 198.18.0.0/15 (RFC
  * 2544), so it cannot be public Internet infrastructure. The first three
- * hextets are exactly 0x2001, 0x0002, and 0x0000 (either explicit "0" or
- * compressed via "::"). Parse them numerically so textual lookalikes and
- * addresses outside the /48 (such as 2001:2:1::1 or 2001:3::1) stay out. */
+ * hextets are exactly 0x2001, 0x0002, and 0x0000; adjacent space such as
+ * 2001:2:1::1 or 2001:3::1 stays out. */
 static int
 is_ipv6_benchmarking_resolver(const char *ip) {
-    unsigned int first;
-    unsigned int second;
-    unsigned int third;
+    unsigned int h[8];
 
-    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
-    if (!ipv6_second_hextet(ip, &second) || second != 0x0002U) return 0;
-    if (!ipv6_third_hextet(ip, &third)) return 0;
-    return third == 0x0000U;
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x2001U && h[1] == 0x0002U && h[2] == 0x0000U;
 }
 
 /* IPv6 AMT (Automatic Multicast Tunneling) space is 2001:3::/32 (RFC 7450;
  * IANA Globally Reachable = False): reserved for AMT relays/gateways, so it
  * cannot be public Internet infrastructure. The first two hextets are
- * exactly 0x2001 and 0x0003; parse them numerically so textual lookalikes
- * and addresses outside the /32 (such as 2001:4::1) stay out. */
+ * exactly 0x2001 and 0x0003; addresses outside the /32 (such as 2001:4::1)
+ * stay out. */
 static int
 is_ipv6_amt_resolver(const char *ip) {
-    unsigned int first;
-    unsigned int second;
+    unsigned int h[8];
 
-    if (!ipv6_first_hextet(ip, &first) || first != 0x2001U) return 0;
-    if (!ipv6_second_hextet(ip, &second)) return 0;
-    return second == 0x0003U;
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x2001U && h[1] == 0x0003U;
 }
 
 /* SRv6 SID space is 5f00::/16 (RFC 9602; IANA Globally Reachable = False):
  * reserved for Segment Routing over IPv6 segment identifiers, so it cannot
  * be public Internet infrastructure. The /16 is exactly the first hextet
- * 0x5f00; parse it numerically so adjacent space (0x5e00 or 0x5f01) stays
- * out. */
+ * 0x5f00; adjacent space (0x5e00 or 0x5f01) stays out. */
 static int
 is_ipv6_srv6_resolver(const char *ip) {
-    unsigned int first;
+    unsigned int h[8];
 
-    if (!ipv6_first_hextet(ip, &first)) return 0;
-    return first == 0x5f00U;
-}
-
-/* Parse an IPv6 address into its eight 16-bit hextets. inet_pton is a
- * libc text-conversion function, not a network operation: it performs no
- * socket, resolver, or other network syscall, so the zero-network invariant
- * is preserved while malformed input and alternative spellings are handled
- * by the same well-tested parser the host libc already provides. */
-static int
-ipv6_parse_hextets(const char *ip, unsigned int out[8]) {
-    struct in6_addr addr;
-    int i;
-
-    if (inet_pton(AF_INET6, ip, &addr) != 1) return 0;
-    for (i = 0; i < 8; i++) {
-        out[i] = ((unsigned int)addr.s6_addr[i * 2] << 8) |
-                 (unsigned int)addr.s6_addr[i * 2 + 1];
-    }
-    return 1;
+    if (!ipv6_parse_hextets(ip, h)) return 0;
+    return h[0] == 0x5f00U;
 }
 
 /* The IPv6 unspecified address is exactly ::/128 (RFC 4291; IANA Globally
@@ -1066,61 +932,66 @@ is_ipv6_documentation_3fff_resolver(const char *ip) {
     return h[0] == 0x3fffU && h[1] <= 0x0fffU;
 }
 
-/* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
- * cannot be public Internet infrastructure; 127.0.0.53 is the usual
- * systemd-resolved stub. Parse the first octet numerically and require the
- * dotted separator so only the /8 is covered. */
+/* Parse a strict dotted-decimal IPv4 address into octets. inet_pton performs
+ * no network operation; using it here means range exemptions apply only to a
+ * complete valid address rather than to a malformed token with a familiar
+ * prefix. */
 static int
-is_ipv4_loopback(const char *ip) {
-    const char *p = ip;
-    int octet = 0;
-    int digits = 0;
+ipv4_parse_octets(const char *ip, unsigned int out[4]) {
+    struct in_addr addr;
+    const unsigned char *b;
+    int i;
 
-    while (digits < 3 && *p >= '0' && *p <= '9') {
-        octet = octet * 10 + (*p - '0');
-        p++;
-        digits++;
-    }
-    return digits > 0 && *p == '.' && octet == 127;
+    if (inet_pton(AF_INET, ip, &addr) != 1) return 0;
+    b = (const unsigned char *)&addr;
+    for (i = 0; i < 4; i++) out[i] = (unsigned int)b[i];
+    return 1;
 }
 
-/* CGNAT/shared ISP space is 100.64.0.0/10: the second octet is 64..127.
- * Parse that octet instead of matching a broad "100." prefix, which would
- * also swallow ordinary public addresses such as 100.200.0.1. */
+/* IPv4 loopback space is 127.0.0.0/8. It is host-local by definition and
+ * cannot be public Internet infrastructure; 127.0.0.53 is the usual
+ * systemd-resolved stub. */
+static int
+is_ipv4_loopback(const char *ip) {
+    unsigned int o[4];
+
+    if (!ipv4_parse_octets(ip, o)) return 0;
+    return o[0] == 127U;
+}
+
+/* CGNAT/shared ISP space is 100.64.0.0/10: the second octet is 64..127. */
 static int
 is_ipv4_cgnat(const char *ip) {
-    const char *p;
-    int octet = 0;
-    int digits = 0;
+    unsigned int o[4];
 
-    if (strncmp(ip, "100.", 4) != 0) return 0;
-    p = ip + 4;
-    while (digits < 3 && *p >= '0' && *p <= '9') {
-        octet = octet * 10 + (*p - '0');
-        p++;
-        digits++;
-    }
-    return digits > 0 && *p == '.' && octet >= 64 && octet <= 127;
+    if (!ipv4_parse_octets(ip, o)) return 0;
+    return o[0] == 100U && o[1] >= 64U && o[1] <= 127U;
 }
 
 /* RFC 2544 benchmark-test space is 198.18.0.0/15: the second octet is
  * 18..19. It is reserved for device benchmarking and cannot be public
- * Internet infrastructure. Parse the octet numerically so a broad "198."
- * prefix does not swallow ordinary public addresses outside the range. */
+ * Internet infrastructure. */
 static int
 is_ipv4_benchmark(const char *ip) {
-    const char *p;
-    int octet = 0;
-    int digits = 0;
+    unsigned int o[4];
 
-    if (strncmp(ip, "198.", 4) != 0) return 0;
-    p = ip + 4;
-    while (digits < 3 && *p >= '0' && *p <= '9') {
-        octet = octet * 10 + (*p - '0');
-        p++;
-        digits++;
-    }
-    return digits > 0 && *p == '.' && octet >= 18 && octet <= 19;
+    if (!ipv4_parse_octets(ip, o)) return 0;
+    return o[0] == 198U && (o[1] == 18U || o[1] == 19U);
+}
+
+/* RFC-1918 and link-local resolver space: 10.0.0.0/8, 172.16.0.0/12,
+ * 192.168.0.0/16, and 169.254.0.0/16. These prefixes are normal local
+ * forwarder addresses; malformed strings that merely begin with one of them
+ * do not parse here and therefore stay visible as unfamiliar input. */
+static int
+is_ipv4_private_resolver(const char *ip) {
+    unsigned int o[4];
+
+    if (!ipv4_parse_octets(ip, o)) return 0;
+    return o[0] == 10U ||
+           (o[0] == 172U && o[1] >= 16U && o[1] <= 31U) ||
+           (o[0] == 192U && o[1] == 168U) ||
+           (o[0] == 169U && o[1] == 254U);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -1325,11 +1196,7 @@ hlse_check_network(void) {
                         is_ipv4_loopback(ip) ||
                         is_ipv4_cgnat(ip) ||
                         is_ipv4_benchmark(ip) ||
-                        strncmp(ip, "169.254.", 8) == 0 ||
-                        strncmp(ip, "10.", 3) == 0 ||
-                        strncmp(ip, "192.168.", 8) == 0 ||
-                        (strncmp(ip, "172.", 4) == 0 &&
-                         atoi(ip + 4) >= 16 && atoi(ip + 4) <= 31)); /* RFC-1918 only */
+                        is_ipv4_private_resolver(ip));
                     if (!is_known) {
                         v.score += 20;
                         if (v.n_reasons < HLSE_NET_MAX_REASONS)

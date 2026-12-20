@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <pwd.h>
 #include <errno.h>
+#include <arpa/inet.h>
 
 #include "hlse_audit.h"
 #include "hlse_util.h"
@@ -74,6 +75,28 @@ static void
 av_coverage(AuditVerdict *v, int denied) {
     if (denied) v->checks_skipped = 1;
     else        v->checks_run = 1;
+}
+
+/* Validate a resolver token as a complete IPv6 address, permitting the
+ * nonempty scope suffix resolv.conf uses for link-local DNS. inet_pton is a
+ * text conversion only — no resolver or socket operation is performed. */
+static int
+audit_ipv6_token_valid(const char *token) {
+    struct in6_addr addr;
+    char text[128];
+    const char *zone = strchr(token, '%');
+    const char *parse = token;
+
+    if (zone) {
+        size_t len = (size_t)(zone - token);
+        if (len == 0 || len >= sizeof(text) || zone[1] == '\0' ||
+            strchr(zone + 1, '%') != NULL)
+            return 0;
+        memcpy(text, token, len);
+        text[len] = '\0';
+        parse = text;
+    }
+    return inet_pton(AF_INET6, parse, &addr) == 1;
 }
 
 /* Advance past leading blanks in a config line; return NULL when the line
@@ -420,20 +443,32 @@ hlse_audit_dns(void) {
         while (fgets(line, sizeof(line), fp)) {
             if (strncmp(line, "nameserver", 10) == 0) {
                 nameserver_count++;
-                /* Check for suspicious nameservers (non-well-known) */
+                /* Check for suspicious nameservers (non-well-known). The
+                 * exemption is keyed to a complete valid address token: a
+                 * malformed string such as "8.8.8.8evil" must not inherit
+                 * trust because a well-known address is a substring of it. */
                 char *ns = line + 10;
+                char token[64];
                 while (*ns == ' ') ns++;
-                /* Well-known DNS: 8.8.8.8, 8.8.4.4, 1.1.1.1, 9.9.9.9 */
-                if (strstr(ns, "8.8.8.8") || strstr(ns, "8.8.4.4") ||
-                    strstr(ns, "1.1.1.1") || strstr(ns, "1.0.0.1") ||
-                    strstr(ns, "9.9.9.9") || strstr(ns, "208.67.") ||
-                    strstr(ns, "127.0.0.") || strstr(ns, "::1"))
-                {
-                    /* Known good */
-                } else {
-                    av_add(&v, 15, AUDIT_MEDIUM,
-                        "A3: Custom nameserver: %.*s (verify this is intentional)",
-                        30, ns);
+                if (sscanf(ns, "%63s", token) == 1) {
+                    struct in_addr a4;
+                    int valid4 = inet_pton(AF_INET, token, &a4) == 1;
+                    int valid6 = audit_ipv6_token_valid(token);
+                    int known = (valid4 || valid6) &&
+                        (strcmp(token, "8.8.8.8") == 0 ||
+                         strcmp(token, "8.8.4.4") == 0 ||
+                         strcmp(token, "1.1.1.1") == 0 ||
+                         strcmp(token, "1.0.0.1") == 0 ||
+                         strcmp(token, "9.9.9.9") == 0 ||
+                         (valid4 && strncmp(token, "208.67.", 7) == 0) ||
+                         (valid4 && strncmp(token, "127.0.0.", 8) == 0) ||
+                         (valid6 && (strcmp(token, "::1") == 0 ||
+                                     strncmp(token, "::1%", 4) == 0)));
+                    if (!known) {
+                        av_add(&v, 15, AUDIT_MEDIUM,
+                            "A3: Custom nameserver: %.30s (verify this is intentional)",
+                            token);
+                    }
                 }
             }
         }
