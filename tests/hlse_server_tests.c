@@ -110,6 +110,174 @@ static void t_escape_bound(void) {
     else FAIL("overflow");
 }
 
+/* Write one small wire image through a socketpair, half-close the writing
+ * side, then run the server's real request reader on the other end. The
+ * half-close is part of the precondition for incomplete-body cases: the
+ * server must distinguish EOF before Content-Length bytes from a complete
+ * body, not treat whatever happened to arrive as the body. */
+static int
+read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
+    int sv[2];
+    size_t off = 0;
+    int rc;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -999;
+    while (off < wire_len) {
+        ssize_t n = write(sv[0], wire + off, wire_len - off);
+        if (n <= 0) { close(sv[0]); close(sv[1]); return -999; }
+        off += (size_t)n;
+    }
+    shutdown(sv[0], SHUT_WR);
+    rc = read_request(sv[1], buf, cap);
+    close(sv[0]);
+    close(sv[1]);
+    return rc;
+}
+
+static void t_cl_exact_positive(void) {
+    static const char body[] = "{\"url\":\"https://github.com\"}";
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Length: 28\r\n"
+        "\r\n"
+        "{\"url\":\"https://github.com\"}";
+    char buf[512];
+    size_t header_len = (size_t)(strstr(wire, "\r\n\r\n") - wire) + 4;
+    int rc = read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf));
+
+    TEST("content-length: exact valid request reads whole body");
+    if (rc == (int)(sizeof(wire) - 1) && strcmp(buf + header_len, body) == 0) PASS();
+    else FAIL("valid body was not preserved exactly");
+}
+
+static void t_cl_ows_positive(void) {
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "content-length:   2 \t\r\n"
+        "\r\n"
+        "{}";
+    char buf[512];
+    int rc = read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf));
+
+    TEST("content-length: lowercase name and outer OWS valid");
+    if (rc == (int)(sizeof(wire) - 1)) PASS();
+    else FAIL("RFC-permitted outer whitespace was rejected");
+}
+
+static void t_cl_boundary_is_exact(void) {
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Content-Length: 1\r\n"
+        "\r\n"
+        "{\"url\":\"https://github.com\"}";
+    char buf[512];
+    size_t header_len = (size_t)(strstr(wire, "\r\n\r\n") - wire) + 4;
+    int rc = read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf));
+
+    TEST("content-length: bytes past declared length are excluded");
+    if (rc == (int)(header_len + 1) && buf[header_len] == '{' &&
+        buf[header_len + 1] == '\0') PASS();
+    else FAIL("reader consumed beyond the declared body");
+}
+
+static void t_cl_invalid_forms(void) {
+    static const char *bad[] = { "1x", "+1", "-1", "1 2", "1,1", "", " \t" };
+    int ok = 1;
+    size_t i;
+
+    TEST("content-length: non-digit/sign/suffix forms rejected");
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char wire[512];
+        char buf[512];
+        int nw = snprintf(wire, sizeof(wire),
+            "POST /api/v1/scan/url HTTP/1.1\r\n"
+            "Content-Length: %s\r\n"
+            "\r\n"
+            "{}", bad[i]);
+        int rc;
+        if (nw < 0 || (size_t)nw >= sizeof(wire)) { ok = 0; break; }
+        rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+        if (rc != REQ_BAD_CONTENT_LENGTH) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("an invalid field value was silently interpreted");
+}
+
+static void t_cl_duplicates_rejected(void) {
+    static const char wire_identical[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Content-Length: 2\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n"
+        "{}";
+    static const char wire_conflict[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Content-Length: 1\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n"
+        "{}";
+    char buf[512];
+
+    TEST("content-length: duplicate field lines rejected");
+    if (read_wire_request(wire_identical, sizeof(wire_identical) - 1, buf, sizeof(buf)) == REQ_BAD_CONTENT_LENGTH &&
+        read_wire_request(wire_conflict, sizeof(wire_conflict) - 1, buf, sizeof(buf)) == REQ_BAD_CONTENT_LENGTH) PASS();
+    else FAIL("duplicate framing was silently interpreted");
+}
+
+static void t_cl_decimal_boundaries(void) {
+    size_t out = 0;
+    int leading_ok, cap_ok, over_cap;
+
+    TEST("content-length: leading zeros and cap boundary exact");
+    leading_ok = parse_content_length_value("000000000000000000000000002", 27, &out) == 0 && out == 2;
+    cap_ok = parse_content_length_value("65536", 5, &out) == 0 && out == (size_t)MAX_BODY;
+    over_cap = parse_content_length_value("65537", 5, &out) == 1;
+    if (leading_ok && cap_ok && over_cap) PASS();
+    else FAIL("decimal boundary was truncated or misclassified");
+}
+
+static void t_cl_incomplete_rejected(void) {
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Content-Length: 3\r\n"
+        "\r\n"
+        "{}";
+    char buf[512];
+
+    TEST("content-length: EOF before declared length rejected");
+    if (read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf)) == REQ_INCOMPLETE_BODY) PASS();
+    else FAIL("a short body was treated as complete");
+}
+
+static void t_cl_oversize_no_width_truncation(void) {
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Content-Length: 999999999999999999999999999\r\n"
+        "\r\n"
+        "{}";
+    char buf[512];
+
+    TEST("content-length: huge decimal cannot wrap into range");
+    if (read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE) PASS();
+    else FAIL("a huge decimal was truncated or accepted");
+}
+
+static void t_cl_similar_header_not_framing(void) {
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "X-Content-Length: 1\r\n"
+        "\r\n"
+        "{}";
+    char buf[512];
+    size_t header_len = (size_t)(strstr(wire, "\r\n\r\n") - wire) + 4;
+    int rc = read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf));
+
+    TEST("content-length: X-Content-Length is not framing");
+    if (rc == (int)header_len && buf[header_len] == '\0') PASS();
+    else FAIL("similarly named header controlled the body length");
+}
+
 /* rate_limit_check() tests. Each test uses a distinct fake IP so the shared
  * g_rate_buckets table (module-global, since we #include hlse_server.c
  * directly) doesn't cross-contaminate between tests. */
@@ -161,6 +329,15 @@ int main(void) {
     t_json_truncation_safe();
     t_escape_output();
     t_escape_bound();
+    t_cl_exact_positive();
+    t_cl_ows_positive();
+    t_cl_boundary_is_exact();
+    t_cl_invalid_forms();
+    t_cl_duplicates_rejected();
+    t_cl_decimal_boundaries();
+    t_cl_incomplete_rejected();
+    t_cl_oversize_no_width_truncation();
+    t_cl_similar_header_not_framing();
     t_rate_fresh_ip_allowed();
     t_rate_burst_within_limit();
     t_rate_exceeds_limit();

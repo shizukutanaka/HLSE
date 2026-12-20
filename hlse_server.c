@@ -63,6 +63,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <signal.h>
 #include <unistd.h>
@@ -528,41 +529,143 @@ serve_static(ConnCtx *cx, const char *path) {
 
 /* --------------------------- request handling ------------------------ */
 
-/* Read the full request (headers + optional body) into buf. Returns total
- * bytes, or negative on error/oversize. Parses Content-Length for body size. */
+enum {
+    REQ_IO_ERROR = -1,
+    REQ_TOO_LARGE = -2,
+    REQ_BAD_CONTENT_LENGTH = -3,
+    REQ_INCOMPLETE_BODY = -4
+};
+
+/* Parse one Content-Length field value after trimming the optional whitespace
+ * HTTP permits around field values. The value itself must be 1*DIGIT: unlike
+ * strtol, no sign, prefix parse, embedded whitespace or suffix is accepted.
+ * Returns 0 on success, 1 when the valid decimal value exceeds MAX_BODY, and
+ * -1 when the field value is not a Content-Length at all. Values above the
+ * server cap do not need exact representation: once the accumulation proves
+ * the value is over MAX_BODY, the policy decision (413) is already fixed. */
+static int
+parse_content_length_value(const char *value, size_t len, size_t *out) {
+    size_t first = 0;
+    size_t end = len;
+    size_t n = 0;
+    int too_large = 0;
+
+    while (first < end && (value[first] == ' ' || value[first] == '\t')) first++;
+    while (end > first && (value[end - 1] == ' ' || value[end - 1] == '\t')) end--;
+    if (first == end) return -1;
+
+    for (; first < end; first++) {
+        unsigned int digit;
+        if (value[first] < '0' || value[first] > '9') return -1;
+        digit = (unsigned int)(value[first] - '0');
+        if (!too_large) {
+            if (n > ((size_t)MAX_BODY - digit) / 10) {
+                too_large = 1;
+            } else {
+                n = n * 10 + digit;
+            }
+        }
+    }
+    if (too_large) return 1;
+    *out = n;
+    return 0;
+}
+
+/* Find Content-Length field lines in a complete header block. Field names are
+ * matched exactly (case-insensitively) at the start of a header line, so an
+ * X-Content-Length header or text in the body cannot be mistaken for framing.
+ * Any duplicate is invalid: RFC 9110 permits implementations to reject even
+ * identical duplicates, and rejecting them avoids having two acceptable
+ * interpretations of the same wire image. Returns 0 on success, 1 when the
+ * value is over the server cap, and -1 for invalid/duplicate framing. */
+static int
+scan_content_length(const char *buf, size_t header_end, size_t *out) {
+    size_t pos = 0;
+    size_t headers_end;
+    int seen = 0;
+
+    *out = 0;
+    if (header_end < 4) return -1;
+    headers_end = header_end - 4;
+
+    while (pos < headers_end) {
+        size_t eol = pos;
+        size_t line_len;
+        while (eol + 1 < header_end && !(buf[eol] == '\r' && buf[eol + 1] == '\n')) eol++;
+        if (eol + 1 >= header_end) break;
+        line_len = eol - pos;
+
+        if (line_len > 14 && strncasecmp(buf + pos, "Content-Length", 14) == 0 &&
+            buf[pos + 14] == ':') {
+            int rc;
+            if (seen) return -1;
+            seen = 1;
+            rc = parse_content_length_value(buf + pos + 15, line_len - 15, out);
+            if (rc != 0) return rc;
+        }
+        pos = eol + 2;
+    }
+    return 0;
+}
+
+/* Read one request (headers + the exact optional body) into buf. Returns
+ * total bytes in the message, or negative on error/oversize/invalid framing.
+ * Once headers are complete, reads are limited to the declared body length;
+ * bytes already coalesced past that boundary are cut off before dispatch so
+ * the parsed body can never be longer than Content-Length. With no
+ * Content-Length the request has no body, as HTTP framing specifies. */
 static int
 read_request(int fd, char *buf, size_t cap) {
     size_t total = 0;
     size_t header_end = 0;
-    long content_length = -1;
+    size_t content_length = 0;
     int have_headers = 0;
 
     while (total < cap - 1) {
-        ssize_t n = read(fd, buf + total, cap - 1 - total);
-        if (n < 0) { if (errno == EINTR) continue; return -1; }
-        if (n == 0) break;  /* client closed */
+        size_t want = cap - 1 - total;
+        ssize_t n;
+
+        if (have_headers) {
+            size_t body_have = total - header_end;
+            size_t remaining;
+            if (body_have >= content_length) break;
+            remaining = content_length - body_have;
+            if (remaining < want) want = remaining;
+        }
+
+        n = read(fd, buf + total, want);
+        if (n < 0) { if (errno == EINTR) continue; return REQ_IO_ERROR; }
+        if (n == 0) {
+            if (have_headers && total - header_end < content_length)
+                return REQ_INCOMPLETE_BODY;
+            break;  /* client closed */
+        }
         total += (size_t)n;
         buf[total] = '\0';
 
         if (!have_headers) {
             char *sep = strstr(buf, "\r\n\r\n");
             if (sep) {
-                const char *cl;
+                int cl_status;
                 have_headers = 1;
                 header_end = (size_t)(sep - buf) + 4;
-                cl = strcasestr(buf, "content-length:");
-                if (cl) {
-                    content_length = strtol(cl + 15, NULL, 10);
-                    if (content_length < 0) return -1;
-                    if (content_length > MAX_BODY) return -2;  /* too large */
-                } else {
-                    content_length = 0;
-                }
+                cl_status = scan_content_length(buf, header_end, &content_length);
+                if (cl_status < 0) return REQ_BAD_CONTENT_LENGTH;
+                if (cl_status > 0) return REQ_TOO_LARGE;
             }
         }
         if (have_headers) {
             size_t body_have = total - header_end;
-            if (content_length >= 0 && body_have >= (size_t)content_length) break;
+            if (body_have >= content_length) break;
+        }
+    }
+
+    if (have_headers) {
+        size_t logical_total = header_end + content_length;
+        if (total < logical_total) return REQ_INCOMPLETE_BODY;
+        if (total > logical_total) {
+            total = logical_total;
+            buf[total] = '\0';
         }
     }
     return (int)total;
@@ -579,7 +682,9 @@ handle_connection(ConnCtx *cx) {
     if (!buf) { return; }
 
     total = read_request(cx->fd, buf, MAX_REQUEST + 1);
-    if (total == -2) { send_error(cx, 413, "Payload Too Large", "request body exceeds limit"); free(buf); return; }
+    if (total == REQ_TOO_LARGE) { send_error(cx, 413, "Payload Too Large", "request body exceeds limit"); free(buf); return; }
+    if (total == REQ_BAD_CONTENT_LENGTH) { send_error(cx, 400, "Bad Request", "invalid Content-Length"); free(buf); return; }
+    if (total == REQ_INCOMPLETE_BODY) { send_error(cx, 400, "Bad Request", "incomplete request body"); free(buf); return; }
     if (total <= 0) { free(buf); return; }
 
     if (sscanf(buf, "%7s %1023s", method, path) != 2) {
