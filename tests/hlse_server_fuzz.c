@@ -2,10 +2,10 @@
  * tests/hlse_server_fuzz.c
  *
  * Fuzz harness for hlse-server's untrusted-input surface: the JSON request
- * parser (json_get_string) and JSON output escaper (json_escape_append).
- * These are the only parsers in HLSE that consume bytes from a network
- * peer (an HTTP request body), so they get the same fuzzing rigor as the
- * URL/text/secrets/supply/file modules.
+ * parser (json_get_string), JSON output escaper (json_escape_append), and
+ * HTTP Content-Length framing parser. These are the parsers in HLSE that
+ * consume bytes from a network peer, so they get the same fuzzing rigor as
+ * the URL/text/secrets/supply/file modules.
  *
  * Uses the same portable smoke-fuzzer approach as hlse_secrets_fuzz.c:
  * deterministic PRNG, signal-handler crash detection, invariant checks
@@ -14,6 +14,8 @@
  * Functions exercised:
  *   json_get_string(json, key, out, outsz)
  *   json_escape_append(dst, cap, len, src)
+ *   parse_content_length_value(value, len, out)
+ *   scan_content_length(header, header_end, out)
  *
  * Build (plain):
  *   gcc -O0 -g -Wall -Wextra -D_POSIX_C_SOURCE=200809L -DHLSE_CORE_AS_LIB \
@@ -109,7 +111,7 @@ int main(int argc, char **argv) {
     unsigned long seed = (argc > 2) ? (unsigned long)atol(argv[2]) : 0xFEEDFACEUL;
     if (seed == 0) seed = (unsigned long)time(NULL);
 
-    printf("HLSE Server Fuzz Harness (JSON parser + escaper)\n");
+    printf("HLSE Server Fuzz Harness (JSON + Content-Length parsers)\n");
     printf("  iterations: %ld\n  seed:       0x%lx\n\n", iterations, seed);
 
     struct sigaction sa;
@@ -168,6 +170,46 @@ int main(int argc, char **argv) {
             if (esc_len >= sizeof(esc) || strnlen(esc, sizeof(esc)) >= sizeof(esc)) {
                 invariant_fail++;
                 printf("  INVARIANT FAIL (escaper overflow) gen=%s\n", gen_names[g]);
+            }
+
+            /* Exercise the bounded numeric parser on the raw bytes (including
+             * NULs: it receives an explicit length) and the header-line scanner
+             * with those bytes embedded as an adversarial field value. Random
+             * CR/LF bytes may split or duplicate lines; that is desirable input
+             * shape coverage. Neither parser may return success outside the
+             * server body cap or an out-of-family status code. */
+            {
+                size_t cl_value = 0;
+                int clrc = parse_content_length_value(buf, len, &cl_value);
+                if ((clrc != -1 && clrc != 0 && clrc != 1) ||
+                    (clrc == 0 && cl_value > (size_t)MAX_BODY)) {
+                    invariant_fail++;
+                    printf("  INVARIANT FAIL (content-length value parser) gen=%s\n", gen_names[g]);
+                }
+            }
+            {
+                char hdr[2048];
+                static const char prefix[] =
+                    "POST /api/v1/scan/url HTTP/1.1\r\nContent-Length: ";
+                static const char suffix[] = "\r\n\r\n";
+                size_t pos = sizeof(prefix) - 1;
+                size_t copy = len;
+                size_t scan_value = 0;
+                int src;
+                if (copy > sizeof(hdr) - pos - (sizeof(suffix) - 1) - 1)
+                    copy = sizeof(hdr) - pos - (sizeof(suffix) - 1) - 1;
+                memcpy(hdr, prefix, pos);
+                memcpy(hdr + pos, buf, copy);
+                pos += copy;
+                memcpy(hdr + pos, suffix, sizeof(suffix) - 1);
+                pos += sizeof(suffix) - 1;
+                hdr[pos] = '\0';
+                src = scan_content_length(hdr, pos, &scan_value);
+                if ((src != -1 && src != 0 && src != 1) ||
+                    (src == 0 && scan_value > (size_t)MAX_BODY)) {
+                    invariant_fail++;
+                    printf("  INVARIANT FAIL (content-length header scanner) gen=%s\n", gen_names[g]);
+                }
             }
         } else {
             crashes++;

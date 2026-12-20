@@ -89,6 +89,64 @@ B="http://127.0.0.1:$PORT"
 echo "HLSE server integration ($B)"
 echo "════════════════════════════════════════"
 
+# Send exact HTTP wire images that curl correctly refuses or normalizes.
+# The helper prints "<status> <response body>" for direct fixed-string checks;
+# it does not decide success itself.
+raw_post() {
+  python3 - "$PORT" "$1" "${2:-}" <<'RAW_POST_PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+mode = sys.argv[2]
+arg = sys.argv[3]
+body = b'{"url":"https://github.com"}'
+length = str(len(body)).encode('ascii')
+lines = []
+if mode == 'exact':
+    lines = [b'Content-Length: ' + length + b'\r\n']
+elif mode == 'ows':
+    lines = [b'content-length:   ' + length + b' \t\r\n']
+elif mode == 'value':
+    lines = [b'Content-Length: ' + arg.encode('latin1') + b'\r\n']
+elif mode == 'incomplete':
+    lines = [b'Content-Length: ' + str(len(body) + 1).encode('ascii') + b'\r\n']
+elif mode == 'conflict':
+    lines = [b'Content-Length: 1\r\n', b'Content-Length: ' + length + b'\r\n']
+elif mode == 'identical':
+    lines = [b'Content-Length: ' + length + b'\r\n'] * 2
+elif mode == 'xcl':
+    lines = [b'X-Content-Length: 1\r\n']
+elif mode == 'none':
+    lines = []
+else:
+    raise SystemExit('unknown raw_post mode')
+
+wire = (b'POST /api/v1/scan/url HTTP/1.1\r\n'
+        b'Host: 127.0.0.1\r\n' + b''.join(lines) +
+        b'Connection: close\r\n\r\n' + body)
+s = socket.create_connection(('127.0.0.1', port), timeout=3)
+s.sendall(wire)
+s.shutdown(socket.SHUT_WR)
+s.settimeout(3)
+out = b''
+try:
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        out += chunk
+except socket.timeout:
+    pass
+s.close()
+parts = out.split(b'\r\n\r\n', 1)
+first = parts[0].split(b'\r\n', 1)[0].split()
+code = first[1].decode('ascii') if len(first) >= 2 else '000'
+response_body = parts[1] if len(parts) == 2 else b''
+sys.stdout.write(code + ' ' + response_body.decode('latin1', 'replace'))
+RAW_POST_PY
+}
+
 check "health ok"        "$(curl -s $B/api/v1/health)" '"status":"ok"'
 check "version present"  "$(curl -s $B/api/v1/version)" '"version"'
 check "url spoof ISOLATE" \
@@ -112,6 +170,26 @@ check "oversize 413" \
 check "dashboard served" "$(curl -s $B/)" '<title>HLSE'
 check "static css" "$(curl -s -o /dev/null -w '%{http_code}' $B/style.css)" '200'
 check "security header" "$(curl -s -D - -o /dev/null $B/api/v1/health)" 'Content-Security-Policy'
+check "content-length exact positive" \
+  "$(raw_post exact)" '200 {"kind":"url"'
+check "content-length outer OWS positive" \
+  "$(raw_post ows)" '200 {"kind":"url"'
+check "content-length suffix garbage rejected" \
+  "$(raw_post value 1x)" '400 {"error":"invalid Content-Length"}'
+check "content-length signed value rejected" \
+  "$(raw_post value +1)" '400 {"error":"invalid Content-Length"}'
+check "content-length declared prefix is the whole body" \
+  "$(raw_post value 1)" '400 {"error":"missing or invalid '"'"'url'"'"' field"}'
+check "content-length EOF before declared length rejected" \
+  "$(raw_post incomplete)" '400 {"error":"incomplete request body"}'
+check "content-length conflicting duplicates rejected" \
+  "$(raw_post conflict)" '400 {"error":"invalid Content-Length"}'
+check "content-length identical duplicates rejected" \
+  "$(raw_post identical)" '400 {"error":"invalid Content-Length"}'
+check "x-content-length is not framing" \
+  "$(raw_post xcl)" '400 {"error":"missing or invalid '"'"'url'"'"' field"}'
+check "absent content-length means no body" \
+  "$(raw_post none)" '400 {"error":"missing or invalid '"'"'url'"'"' field"}'
 
 sigterm_flag="$(mktemp)"
 ( sleep 5; if kill -0 "$SRV" 2>/dev/null; then echo timeout >"$sigterm_flag"; kill -KILL "$SRV" 2>/dev/null; fi ) &

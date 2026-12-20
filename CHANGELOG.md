@@ -5,6 +5,23 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` now treats `Content-Length` as exact HTTP message framing.**
+  The request reader searched the whole received buffer with `strcasestr` and
+  then prefix-parsed with `strtol`, so `X-Content-Length` or body text could
+  become framing, suffix garbage and signs were silently accepted, duplicate
+  field lines were never compared, huge decimal spellings were rejected only as a side effect
+  of `strtol` saturation, bytes coalesced past the declared boundary were handed to
+  the JSON extractor, and EOF before the declared length was treated as a
+  complete body. Header lines are now scanned line-by-line for the exact
+  case-insensitive field name; outer HTTP whitespace is trimmed while the value
+  itself is restricted to digits with no width truncation; duplicates are
+  rejected explicitly (a rejection RFC 9110 permits even for identical values);
+  valid over-limit values remain a 413; invalid framing and incomplete bodies
+  receive distinct 400 responses; and dispatch sees precisely the declared
+  number of body octets. As required by HTTP/1.1, a request without
+  `Content-Length` has a zero-length body rather than whatever bytes happened
+  to share the first read. +9 server unit and +10 server integration cases,
+  with the server fuzz harness extended to both framing parsers.
 - **Value-taking CLI/server options now fail closed when their separated
   value is missing.** A trailing global option such as `--fail-on` was left
   in argv and either scanned as literal text or silently ignored behind a
