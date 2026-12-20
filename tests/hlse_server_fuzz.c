@@ -18,6 +18,7 @@
  *   scan_content_length(header, header_end, out)
  *   parse_chunk_size_line(line, len, out)
  *   scan_transfer_encoding(header, header_end)
+ *   validate_request_head(header, header_end, &request_line)
  *
  * Build (plain):
  *   gcc -O0 -g -Wall -Wextra -D_POSIX_C_SOURCE=200809L -DHLSE_CORE_AS_LIB \
@@ -211,6 +212,17 @@ int main(int argc, char **argv) {
                     (src == 0 && scan_value > (size_t)MAX_BODY)) {
                     invariant_fail++;
                     printf("  INVARIANT FAIL (content-length header scanner) gen=%s\n", gen_names[g]);
+                }
+                {
+                    RequestLine request_line;
+                    int vrc = validate_request_head(hdr, pos, &request_line);
+                    if ((vrc != 0 && vrc != REQ_BAD_HEADER_SYNTAX) ||
+                        (vrc == 0 &&
+                         (strnlen(request_line.method, sizeof(request_line.method)) >= sizeof(request_line.method) ||
+                          strnlen(request_line.path, sizeof(request_line.path)) >= sizeof(request_line.path)))) {
+                        invariant_fail++;
+                        printf("  INVARIANT FAIL (request-head validator) gen=%s\n", gen_names[g]);
+                    }
                 }
             }
             {

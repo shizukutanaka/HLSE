@@ -174,6 +174,9 @@ elif mode == 'te-unframed-coding':
 elif mode == 'te-bad-chunk':
     lines = [b'Transfer-Encoding: chunked\r\n']
     payload = b'ZZ\r\n' + body + b'\r\n0\r\n\r\n'
+elif mode == 'te-bad-trailer':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = hex(len(body))[2:].encode('ascii') + b'\r\n' + body + b'\r\n0\r\nGarbage\r\n\r\n'
 elif mode == 'te-incomplete':
     lines = [b'Transfer-Encoding: chunked\r\n']
     payload = hex(len(body))[2:].encode('ascii') + b'\r\n' + body[:5]
@@ -301,6 +304,79 @@ else:
 RAW_WIRE_PY
 }
 
+# Send request-line/header-grammar probes whose exact wire images curl either
+# normalizes or refuses to emit. As above, expected results are fixed in the
+# checks below rather than inferred from the server's own classification.
+raw_grammar() {
+  python3 - "$PORT" "$1" <<'RAW_GRAMMAR_PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+mode = sys.argv[2]
+body = b'{"url":"https://github.com"}'
+
+def wire_for(line, headers=b'', payload=b''):
+    return (line + b'\r\nHost: x\r\nConnection: close\r\n' +
+            headers + b'\r\n' + payload)
+
+if mode == 'rl-valid-http10':
+    wire = wire_for(b'GET /api/v1/health HTTP/1.0')
+elif mode == 'rl-valid-lenient-ws':
+    wire = wire_for(b'GET\t /api/v1/health  HTTP/1.1 ')
+elif mode == 'rl-version-missing':
+    wire = wire_for(b'GET /api/v1/health')
+elif mode == 'rl-version-garbage':
+    wire = wire_for(b'GET /api/v1/health BOGUS')
+elif mode == 'rl-version-unsupported':
+    wire = wire_for(b'GET /api/v1/health HTTP/2.0')
+elif mode == 'rl-extra-token':
+    wire = wire_for(b'GET /api/v1/health junk HTTP/1.1')
+elif mode == 'rl-bare-lf':
+    wire = wire_for(b'GET\n/api/v1/health\nHTTP/1.1')
+elif mode == 'rl-long-target':
+    wire = wire_for(b'GET /' + b'a' * 1100 + b' HTTP/1.1')
+elif mode == 'hf-ws-before-colon':
+    wire = wire_for(b'GET /api/v1/health HTTP/1.1', b'X-Foo : bar\r\n')
+elif mode == 'hf-no-colon':
+    wire = wire_for(b'GET /api/v1/health HTTP/1.1', b'Garbage\r\n')
+elif mode == 'hf-bare-lf-value':
+    wire = wire_for(b'GET /api/v1/health HTTP/1.1', b'X-Foo: a\nb\r\n')
+elif mode == 'hf-obsfold-te-param':
+    chunk = hex(len(body))[2:].encode('ascii') + b'\r\n' + body + b'\r\n0\r\n\r\n'
+    wire = wire_for(b'POST /api/v1/scan/url HTTP/1.1',
+                    b'Transfer-Encoding: chunked\r\n\t;ext=x\r\n', chunk)
+elif mode == 'hf-lf-hides-cl':
+    wire = wire_for(b'POST /api/v1/scan/url HTTP/1.1',
+                    b'X-Foo: a\nContent-Length: ' + str(len(body)).encode('ascii') + b'\r\n', body)
+else:
+    raise SystemExit('unknown raw_grammar mode')
+
+s = socket.create_connection(('127.0.0.1', port), timeout=3)
+s.sendall(wire)
+s.shutdown(socket.SHUT_WR)
+s.settimeout(3)
+out = b''
+try:
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        out += chunk
+except socket.timeout:
+    pass
+s.close()
+if not out:
+    sys.stdout.write('000 <no-response>')
+else:
+    parts = out.split(b'\r\n\r\n', 1)
+    first = parts[0].split(b'\r\n', 1)[0].split()
+    code = first[1].decode('ascii') if len(first) >= 2 else '000'
+    response_body = parts[1] if len(parts) == 2 else b''
+    sys.stdout.write(code + ' ' + response_body.decode('latin1', 'replace'))
+RAW_GRAMMAR_PY
+}
+
 check "health ok"        "$(curl -s $B/api/v1/health)" '"status":"ok"'
 check "version present"  "$(curl -s $B/api/v1/version)" '"version"'
 check "url spoof ISOLATE" \
@@ -338,6 +414,32 @@ check "EOF inside header terminator rejects incomplete headers" \
   "$(raw_wire eof-terminator-mid)" '400 {"error":"incomplete request headers"}'
 check "EOF after complete GET headers remains valid" \
   "$(raw_wire eof-complete-get)" '200 {"status":"ok"'
+check "request-line HTTP/1.0 remains valid" \
+  "$(raw_grammar rl-valid-http10)" '200 {"status":"ok"'
+check "request-line RFC-permitted whitespace leniency remains valid" \
+  "$(raw_grammar rl-valid-lenient-ws)" '200 {"status":"ok"'
+check "request-line missing version rejected" \
+  "$(raw_grammar rl-version-missing)" '400 {"error":"malformed request line"}'
+check "request-line garbage version rejected" \
+  "$(raw_grammar rl-version-garbage)" '400 {"error":"malformed request line"}'
+check "request-line unsupported major version rejected" \
+  "$(raw_grammar rl-version-unsupported)" '505 {"error":"unsupported HTTP version"}'
+check "request-line whitespace inside target rejected" \
+  "$(raw_grammar rl-extra-token)" '400 {"error":"malformed request line"}'
+check "request-line bare LF separators rejected" \
+  "$(raw_grammar rl-bare-lf)" '400 {"error":"malformed request line"}'
+check "request-line overlong target rejected" \
+  "$(raw_grammar rl-long-target)" '414 {"error":"request target exceeds limit"}'
+check "header whitespace before colon rejected" \
+  "$(raw_grammar hf-ws-before-colon)" '400 {"error":"malformed header field"}'
+check "header line without colon rejected" \
+  "$(raw_grammar hf-no-colon)" '400 {"error":"malformed header field"}'
+check "header bare LF in value rejected" \
+  "$(raw_grammar hf-bare-lf-value)" '400 {"error":"malformed header field"}'
+check "obs-folded transfer-encoding parameter rejected" \
+  "$(raw_grammar hf-obsfold-te-param)" '400 {"error":"malformed header field"}'
+check "bare LF cannot hide content-length framing" \
+  "$(raw_grammar hf-lf-hides-cl)" '400 {"error":"malformed header field"}'
 check "request header at exact cap accepted" \
   "$(raw_post header-exact-cap)" '200 {"kind":"url"'
 check "request header one byte over cap rejected" \
@@ -386,6 +488,8 @@ check "unchunked transfer coding has no request framing" \
   "$(raw_post te-unframed-coding)" '400 {"error":"invalid Transfer-Encoding"}'
 check "malformed chunk framing rejected" \
   "$(raw_post te-bad-chunk)" '400 {"error":"invalid Transfer-Encoding"}'
+check "malformed chunked trailer field rejected" \
+  "$(raw_post te-bad-trailer)" '400 {"error":"malformed header field"}'
 check "incomplete chunked body rejected" \
   "$(raw_post te-incomplete)" '400 {"error":"incomplete request body"}'
 check "chunked body at exact cap accepted" \
