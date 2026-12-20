@@ -934,6 +934,57 @@ static void t_te_chunk_cap(void) {
     else FAIL("an over-cap chunk size was accepted");
 }
 
+static void t_drain_consumes_until_peer_eof(void) {
+    static const char input[] = "abcdef";
+    int sv[2];
+    size_t drained = 999;
+
+    TEST("close drain: buffered input is consumed until EOF");
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        write_all(sv[0], input, sizeof(input) - 1);
+        shutdown(sv[0], SHUT_WR);
+        drained = drain_unread_input(sv[1], 64, 100, 1000);
+        close(sv[0]);
+        close(sv[1]);
+    }
+    if (drained == sizeof(input) - 1) PASS();
+    else FAIL("buffered input or peer EOF was not handled");
+}
+
+static void t_drain_byte_cap_is_hard(void) {
+    static const char input[] = "abcdefgh";
+    int sv[2];
+    size_t drained = 999;
+
+    TEST("close drain: byte ceiling is a hard bound");
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        write_all(sv[0], input, sizeof(input) - 1);
+        drained = drain_unread_input(sv[1], 4, 100, 1000);
+        close(sv[0]);
+        close(sv[1]);
+    }
+    if (drained == 4) PASS();
+    else FAIL("the drain read beyond its byte ceiling");
+}
+
+static void t_drain_open_writer_is_time_bounded(void) {
+    int sv[2];
+    size_t drained = 999;
+    long long started;
+    long long elapsed = 999;
+
+    TEST("close drain: open writer cannot suspend close indefinitely");
+    started = monotonic_ms();
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        drained = drain_unread_input(sv[1], 64, 1, 5);
+        elapsed = monotonic_ms() - started;
+        close(sv[0]);
+        close(sv[1]);
+    }
+    if (drained == 0 && elapsed >= 0 && elapsed < 500) PASS();
+    else FAIL("an idle open writer was not bounded by the drain deadline");
+}
+
 /* rate_limit_check() tests. Each test uses a distinct fake IP so the shared
  * g_rate_buckets table (module-global, since we #include hlse_server.c
  * directly) doesn't cross-contaminate between tests. */
@@ -1017,6 +1068,9 @@ int main(void) {
     t_te_malformed_trailer_rejected();
     t_te_incomplete_chunk_rejected();
     t_te_chunk_cap();
+    t_drain_consumes_until_peer_eof();
+    t_drain_byte_cap_is_hard();
+    t_drain_open_writer_is_time_bounded();
     t_rate_fresh_ip_allowed();
     t_rate_burst_within_limit();
     t_rate_exceeds_limit();

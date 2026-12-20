@@ -143,6 +143,18 @@ elif mode == 'header-over-many':
     lines = [b'Content-Length: ' + length + b'\r\n'] + [
         (b'X-H%03d: ' % i) + b'a' * 32 + b'\r\n' for i in range(220)
     ]
+elif mode == 'header-over-one-delayed-fin':
+    lines = [b'Content-Length: ' + length + b'\r\n', b'X-Pad: \r\n']
+elif mode == 'header-over-large-body':
+    large = b'x' * 65536
+    lines = [b'Content-Length: ' + str(len(large)).encode('ascii') + b'\r\n',
+             b'X-Pad: \r\n']
+    payload = large
+elif mode == 'host-duplicate-large-body':
+    large = body + b' ' * 8192
+    lines = [b'Host: example.com\r\n',
+             b'Content-Length: ' + str(len(large)).encode('ascii') + b'\r\n']
+    payload = large
 elif mode == 'header-open-over':
     lines = []
 elif mode == 'te-chunked':
@@ -195,7 +207,8 @@ else:
 wire = (b'POST /api/v1/scan/url HTTP/1.1\r\n'
         b'Host: 127.0.0.1\r\n' + b''.join(lines) +
         b'Connection: close\r\n\r\n' + payload)
-if mode in ('header-exact-cap', 'header-over-one'):
+if mode in ('header-exact-cap', 'header-over-one', 'header-over-one-delayed-fin',
+            'header-over-large-body'):
     header_len = wire.index(b'\r\n\r\n') + 4
     target = 8192 if mode == 'header-exact-cap' else 8193
     pad = target - header_len
@@ -229,6 +242,10 @@ elif mode == 'header-open-over':
     # must answer as soon as MAX_HEADER is exceeded, not wait for EOF.
 else:
     s.sendall(wire)
+    if mode == 'header-over-one-delayed-fin':
+        # Model a client descheduled between send(2) and its half-close. The
+        # server must not turn that ordinary scheduling race into a reset.
+        time.sleep(0.1)
     s.shutdown(socket.SHUT_WR)
 s.settimeout(3)
 out = b''
@@ -582,6 +599,12 @@ check "many request header lines over cap rejected" \
   "$(raw_post header-over-many)" '431 {"error":"request headers exceed limit"}'
 check "unterminated over-cap header rejected before EOF" \
   "$(raw_post header-open-over)" '431 {"error":"request headers exceed limit"}'
+check "over-cap header rejection survives a large unread body" \
+  "$(raw_post header-over-large-body)" '431 {"error":"request headers exceed limit"}'
+check "over-cap header rejection survives a delayed client half-close" \
+  "$(raw_post header-over-one-delayed-fin)" '431 {"error":"request headers exceed limit"}'
+check "duplicate Host rejection survives a large unread body" \
+  "$(raw_post host-duplicate-large-body)" '400 {"error":"missing or invalid Host"}'
 check "content-length exact positive" \
   "$(raw_post exact)" '200 {"kind":"url"'
 check "content-length outer OWS positive" \
