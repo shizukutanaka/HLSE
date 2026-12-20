@@ -6,12 +6,28 @@
  */
 
 #include "hlse_util.h"
+#include "hlse_core_internal.h"
 
 #include <string.h>
+#include <stdlib.h>
+#include <errno.h>
 #include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+
+int
+hlse_parse_long_range(const char *token, long min, long max, long *out) {
+    char *end = NULL;
+    long value;
+    errno = 0;
+    value = strtol(token, &end, 10);
+    if (errno == ERANGE || end == token || *end != '\0' ||
+        value < min || value > max)
+        return 0;
+    *out = value;
+    return 1;
+}
 
 /* ── Shannon entropy ──────────────────────────────────────────────────── */
 
