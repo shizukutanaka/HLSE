@@ -40,6 +40,8 @@
  * Security posture:
  *   - Binds to 127.0.0.1 by default (loopback only).
  *   - Request header block capped (MAX_HEADER); oversized -> 431.
+ *   - EOF before the complete header block is an explicit 400, not a
+ *     truncated request dispatched as if it were complete.
  *   - Request body capped (MAX_BODY); oversized -> 413.
  *   - Static files served ONLY via a fixed 3-route allowlist -- the request
  *     path is never concatenated into a filesystem path, so directory
@@ -537,7 +539,8 @@ enum {
     REQ_INCOMPLETE_BODY = -4,
     REQ_BAD_TRANSFER_ENCODING = -5,
     REQ_UNSUPPORTED_TRANSFER_ENCODING = -6,
-    REQ_HEADER_TOO_LARGE = -7
+    REQ_HEADER_TOO_LARGE = -7,
+    REQ_INCOMPLETE_HEADERS = -8
 };
 
 /* RFC 9110 token characters, restricted to ASCII so the result is independent
@@ -959,7 +962,9 @@ scan_content_length(const char *buf, size_t header_end, size_t *out) {
  * Transfer-Encoding, reads are limited to the declared body length; bytes
  * already coalesced past that boundary are cut off before dispatch so the
  * parsed body can never be longer than Content-Length. With neither framing
- * field the request has no body, as HTTP framing specifies. */
+ * field the request has no body, as HTTP framing specifies. EOF before the
+ * header terminator is not end-of-message: a nonempty partial header block is
+ * rejected explicitly, while a zero-byte close still means no request was sent. */
 static int
 read_request(int fd, char *buf, size_t cap) {
     size_t total = 0;
@@ -988,9 +993,13 @@ read_request(int fd, char *buf, size_t cap) {
         n = read(fd, buf + total, want);
         if (n < 0) { if (errno == EINTR) continue; return REQ_IO_ERROR; }
         if (n == 0) {
-            if (have_headers && total - header_end < content_length)
+            if (!have_headers) {
+                if (total > 0) return REQ_INCOMPLETE_HEADERS;
+                break;  /* client closed without sending a request */
+            }
+            if (total - header_end < content_length)
                 return REQ_INCOMPLETE_BODY;
-            break;  /* client closed */
+            break;  /* complete request; client closed */
         }
         total += (size_t)n;
         buf[total] = '\0';
@@ -1062,6 +1071,7 @@ handle_connection(ConnCtx *cx) {
     if (total == REQ_BAD_CONTENT_LENGTH) { send_error(cx, 400, "Bad Request", "invalid Content-Length"); free(buf); return; }
     if (total == REQ_BAD_TRANSFER_ENCODING) { send_error(cx, 400, "Bad Request", "invalid Transfer-Encoding"); free(buf); return; }
     if (total == REQ_UNSUPPORTED_TRANSFER_ENCODING) { send_error(cx, 501, "Not Implemented", "unsupported Transfer-Encoding"); free(buf); return; }
+    if (total == REQ_INCOMPLETE_HEADERS) { send_error(cx, 400, "Bad Request", "incomplete request headers"); free(buf); return; }
     if (total == REQ_INCOMPLETE_BODY) { send_error(cx, 400, "Bad Request", "incomplete request body"); free(buf); return; }
     if (total <= 0) { free(buf); return; }
 

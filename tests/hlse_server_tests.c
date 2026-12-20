@@ -186,6 +186,48 @@ static void t_header_cap_unterminated_rejected(void) {
     else FAIL("an unterminated over-cap header was dispatched");
 }
 
+static void t_header_eof_incomplete_rejected(void) {
+    static const char *wires[] = {
+        "GET /api",
+        "GET /api/v1/health HTTP/1.1",
+        "GET /api/v1/health HTTP/1.1\r\n",
+        "GET /api/v1/health HTTP/1.1\r\nHost: x",
+        "GET /api/v1/health HTTP/1.1\r\nHost: x\r\n",
+        "GET /api/v1/health HTTP/1.1\r\nHost: x\r\n\r"
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("header EOF: partial header block is never dispatchable");
+    for (i = 0; i < sizeof(wires) / sizeof(wires[0]); i++) {
+        char buf[512];
+        int rc = read_wire_request(wires[i], strlen(wires[i]), buf, sizeof(buf));
+        if (rc != REQ_INCOMPLETE_HEADERS) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("EOF before CRLFCRLF was treated as end of request");
+}
+
+static void t_header_empty_eof_is_not_request(void) {
+    char buf[512];
+
+    TEST("header EOF: zero-byte close carries no request");
+    if (read_wire_request("", 0, buf, sizeof(buf)) == 0) PASS();
+    else FAIL("an empty close was turned into a request or an error response");
+}
+
+static void t_header_complete_get_eof_positive(void) {
+    static const char wire[] =
+        "GET /api/v1/health HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "\r\n";
+    char buf[512];
+
+    TEST("header EOF: complete GET header block remains valid");
+    if (read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf)) == (int)(sizeof(wire) - 1)) PASS();
+    else FAIL("a complete header block was rejected merely because EOF followed");
+}
+
 static void t_cl_exact_positive(void) {
     static const char body[] = "{\"url\":\"https://github.com\"}";
     static const char wire[] =
@@ -580,6 +622,9 @@ int main(void) {
     t_header_cap_exact_boundary();
     t_header_cap_over_one_rejected();
     t_header_cap_unterminated_rejected();
+    t_header_eof_incomplete_rejected();
+    t_header_empty_eof_is_not_request();
+    t_header_complete_get_eof_positive();
     t_cl_exact_positive();
     t_cl_ows_positive();
     t_cl_boundary_is_exact();
