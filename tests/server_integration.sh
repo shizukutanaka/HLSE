@@ -246,6 +246,61 @@ sys.stdout.write(code + ' ' + response_body.decode('latin1', 'replace'))
 RAW_POST_PY
 }
 
+# Send header-completeness probes whose wire image ends at EOF. Unlike
+# raw_post, these requests intentionally omit the CRLFCRLF header terminator;
+# the fixed expected result is part of each check below, not derived from the
+# server's own classification.
+raw_wire() {
+  python3 - "$PORT" "$1" <<'RAW_WIRE_PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+mode = sys.argv[2]
+request_line = b'GET /api/v1/health HTTP/1.1\r\n'
+if mode == 'eof-empty':
+    wire = b''
+elif mode == 'eof-request-line-mid':
+    wire = b'GET /api'
+elif mode == 'eof-request-line-full':
+    wire = request_line
+elif mode == 'eof-header-mid':
+    wire = request_line + b'Host: x'
+elif mode == 'eof-header-line':
+    wire = request_line + b'Host: x\r\n'
+elif mode == 'eof-terminator-mid':
+    wire = request_line + b'Host: x\r\n\r'
+elif mode == 'eof-complete-get':
+    wire = request_line + b'Host: x\r\n\r\n'
+else:
+    raise SystemExit('unknown raw_wire mode')
+
+s = socket.create_connection(('127.0.0.1', port), timeout=3)
+if wire:
+    s.sendall(wire)
+s.shutdown(socket.SHUT_WR)
+s.settimeout(3)
+out = b''
+try:
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        out += chunk
+except socket.timeout:
+    pass
+s.close()
+if not out:
+    sys.stdout.write('000 <no-response>')
+else:
+    parts = out.split(b'\r\n\r\n', 1)
+    first = parts[0].split(b'\r\n', 1)[0].split()
+    code = first[1].decode('ascii') if len(first) >= 2 else '000'
+    response_body = parts[1] if len(parts) == 2 else b''
+    sys.stdout.write(code + ' ' + response_body.decode('latin1', 'replace'))
+RAW_WIRE_PY
+}
+
 check "health ok"        "$(curl -s $B/api/v1/health)" '"status":"ok"'
 check "version present"  "$(curl -s $B/api/v1/version)" '"version"'
 check "url spoof ISOLATE" \
@@ -269,6 +324,20 @@ check "oversize 413" \
 check "dashboard served" "$(curl -s $B/)" '<title>HLSE'
 check "static css" "$(curl -s -o /dev/null -w '%{http_code}' $B/style.css)" '200'
 check "security header" "$(curl -s -D - -o /dev/null $B/api/v1/health)" 'Content-Security-Policy'
+check "EOF before any bytes closes without a response" \
+  "$(raw_wire eof-empty)" '000 <no-response>'
+check "EOF in request line rejects incomplete headers" \
+  "$(raw_wire eof-request-line-mid)" '400 {"error":"incomplete request headers"}'
+check "EOF after request line rejects incomplete headers" \
+  "$(raw_wire eof-request-line-full)" '400 {"error":"incomplete request headers"}'
+check "EOF in header line rejects incomplete headers" \
+  "$(raw_wire eof-header-mid)" '400 {"error":"incomplete request headers"}'
+check "EOF after header line rejects incomplete headers" \
+  "$(raw_wire eof-header-line)" '400 {"error":"incomplete request headers"}'
+check "EOF inside header terminator rejects incomplete headers" \
+  "$(raw_wire eof-terminator-mid)" '400 {"error":"incomplete request headers"}'
+check "EOF after complete GET headers remains valid" \
+  "$(raw_wire eof-complete-get)" '200 {"status":"ok"'
 check "request header at exact cap accepted" \
   "$(raw_post header-exact-cap)" '200 {"kind":"url"'
 check "request header one byte over cap rejected" \
