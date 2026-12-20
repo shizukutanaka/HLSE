@@ -278,6 +278,202 @@ static void t_cl_similar_header_not_framing(void) {
     else FAIL("similarly named header controlled the body length");
 }
 
+static void t_te_chunked_decodes_body(void) {
+    static const char body[] = "{\"url\":\"https://github.com\"}";
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "tRaNsFeR-EnCoDiNg:  cHuNkEd \t\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n";
+    char buf[512];
+    size_t header_len = (size_t)(strstr(wire, "\r\n\r\n") - wire) + 4;
+    size_t body_len = sizeof(body) - 1;
+    int rc = read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf));
+
+    TEST("transfer-encoding: chunked body is decoded exactly");
+    if (rc == (int)(header_len + body_len) &&
+        memcmp(buf + header_len, body, body_len) == 0 &&
+        buf[header_len + body_len] == '\0') PASS();
+    else FAIL("chunked wire format reached the JSON parser");
+}
+
+static void t_te_chunked_split_extensions_trailers(void) {
+    static const char body[] = "{\"url\":\"https://github.com\"}";
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "{\"url\r\n"
+        "17;ignored=yes\r\n"
+        "\":\"https://github.com\"}\r\n"
+        "000;last=yes\r\n"
+        "X-Trailer: discarded\r\n"
+        "\r\n";
+    char buf[512];
+    size_t header_len = (size_t)(strstr(wire, "\r\n\r\n") - wire) + 4;
+    size_t body_len = sizeof(body) - 1;
+    int rc = read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf));
+
+    TEST("transfer-encoding: split chunks/extensions/trailers decode");
+    if (rc == (int)(header_len + body_len) &&
+        memcmp(buf + header_len, body, body_len) == 0) PASS();
+    else FAIL("valid split chunked body was not reassembled");
+}
+
+static void t_te_overrides_content_length(void) {
+    static const char body[] = "{\"url\":\"https://github.com\"}";
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 65537\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n";
+    char buf[512];
+    size_t header_len = (size_t)(strstr(wire, "\r\n\r\n") - wire) + 4;
+    size_t body_len = sizeof(body) - 1;
+    int rc = read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf));
+
+    TEST("transfer-encoding: chunked overrides even overlarge CL");
+    if (rc == (int)(header_len + body_len) &&
+        memcmp(buf + header_len, body, body_len) == 0) PASS();
+    else FAIL("Content-Length displaced Transfer-Encoding framing");
+}
+
+static void t_te_unsupported_codings_rejected(void) {
+    static const char *values[] = { "gzip, chunked", "identity, chunked" };
+    int ok = 1;
+    size_t i;
+
+    TEST("transfer-encoding: unsupported codings rejected with 501 family");
+    for (i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char wire[512];
+        char buf[512];
+        int nw = snprintf(wire, sizeof(wire),
+            "POST /api/v1/scan/url HTTP/1.1\r\n"
+            "Transfer-Encoding: %s\r\n"
+            "\r\n"
+            "0\r\n\r\n", values[i]);
+        int rc;
+        if (nw < 0 || (size_t)nw >= sizeof(wire)) { ok = 0; break; }
+        rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+        if (rc != REQ_UNSUPPORTED_TRANSFER_ENCODING) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("an unsupported transfer coding was interpreted");
+}
+
+static void t_te_invalid_codings_rejected(void) {
+    static const char wire_nonfinal[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked, gzip\r\n"
+        "\r\n"
+        "0\r\n\r\n";
+    static const char wire_duplicate[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "0\r\n\r\n";
+    static const char wire_params[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked;ext=yes\r\n"
+        "\r\n"
+        "0\r\n\r\n";
+    static const char wire_empty[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: \t\r\n"
+        "\r\n"
+        "0\r\n\r\n";
+    static const char wire_gzip_only[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: gzip\r\n"
+        "\r\n"
+        "0\r\n\r\n";
+    char buf[512];
+
+    TEST("transfer-encoding: impossible/malformed coding lists rejected");
+    if (read_wire_request(wire_nonfinal, sizeof(wire_nonfinal) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_duplicate, sizeof(wire_duplicate) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_params, sizeof(wire_params) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_empty, sizeof(wire_empty) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_gzip_only, sizeof(wire_gzip_only) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING) PASS();
+    else FAIL("an invalid Transfer-Encoding was silently interpreted");
+}
+
+static void t_te_bad_chunk_framing_rejected(void) {
+    static const char wire_bad_size[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "ZZ\r\n{}\r\n0\r\n\r\n";
+    static const char wire_bad_data_end[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "2\r\n{}XX0\r\n\r\n";
+    static const char wire_bare_lf[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "2\n{}\r\n0\r\n\r\n";
+    char buf[512];
+
+    TEST("transfer-encoding: malformed chunk framing rejected");
+    if (read_wire_request(wire_bad_size, sizeof(wire_bad_size) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_bad_data_end, sizeof(wire_bad_data_end) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_bare_lf, sizeof(wire_bare_lf) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING) PASS();
+    else FAIL("malformed chunk bytes were silently reinterpreted");
+}
+
+static void t_te_incomplete_chunk_rejected(void) {
+    static const char wire_short_data[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url";
+    static const char wire_short_trailer[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "0\r\n"
+        "X-Trailer: no-end\r\n";
+    char buf[512];
+
+    TEST("transfer-encoding: EOF before complete chunked body rejected");
+    if (read_wire_request(wire_short_data, sizeof(wire_short_data) - 1, buf, sizeof(buf)) == REQ_INCOMPLETE_BODY &&
+        read_wire_request(wire_short_trailer, sizeof(wire_short_trailer) - 1, buf, sizeof(buf)) == REQ_INCOMPLETE_BODY) PASS();
+    else FAIL("a partial chunked stream was treated as complete");
+}
+
+static void t_te_chunk_cap(void) {
+    static const char wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "10001\r\n"
+        "x";
+    static const char wire_huge[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\r\n"
+        "x";
+    char buf[512];
+
+    TEST("transfer-encoding: chunk over decoded body cap rejected");
+    if (read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE &&
+        read_wire_request(wire_huge, sizeof(wire_huge) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE) PASS();
+    else FAIL("an over-cap chunk size was accepted");
+}
+
 /* rate_limit_check() tests. Each test uses a distinct fake IP so the shared
  * g_rate_buckets table (module-global, since we #include hlse_server.c
  * directly) doesn't cross-contaminate between tests. */
@@ -338,6 +534,14 @@ int main(void) {
     t_cl_incomplete_rejected();
     t_cl_oversize_no_width_truncation();
     t_cl_similar_header_not_framing();
+    t_te_chunked_decodes_body();
+    t_te_chunked_split_extensions_trailers();
+    t_te_overrides_content_length();
+    t_te_unsupported_codings_rejected();
+    t_te_invalid_codings_rejected();
+    t_te_bad_chunk_framing_rejected();
+    t_te_incomplete_chunk_rejected();
+    t_te_chunk_cap();
     t_rate_fresh_ip_allowed();
     t_rate_burst_within_limit();
     t_rate_exceeds_limit();
