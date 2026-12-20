@@ -5,6 +5,20 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` now enforces HTTP Host semantics instead of silently
+  accepting missing, duplicate, or malformed fields.** HTTP/1.1 requests
+  without `Host`, requests with more than one `Host` field line, and values
+  outside the RFC 9110 `Host = uri-host [":" port]` grammar previously fell
+  through to normal routing with a 200/404 result. Presence, multiplicity,
+  and value grammar are now validated before framing or dispatch: HTTP/1.1+
+  requests missing `Host` and all HTTP/1.x duplicate or malformed `Host`
+  fields receive an explicit 400. HTTP/1.0 keeps its historical absence
+  exemption, while RFC-valid values — including empty reg-names, ports,
+  bracketed IPv6/IPvFuture literals, percent-encoded reg-names, and outer
+  optional whitespace — remain valid. This is grammar validation only: no
+  virtual-host routing or absolute-form authority matching was added. +4
+  server unit and +22 server integration cases, with the server fuzz harness
+  extended to Host-shaped inputs.
 - **`hlse-server` now treats `Content-Length` as exact HTTP message framing.**
   The request reader searched the whole received buffer with `strcasestr` and
   then prefix-parsed with `strtol`, so `X-Content-Length` or body text could

@@ -18,6 +18,7 @@
  *   scan_content_length(header, header_end, out)
  *   parse_chunk_size_line(line, len, out)
  *   scan_transfer_encoding(header, header_end)
+ *   validate_host_value(value, len)
  *   validate_request_head(header, header_end, &request_line)
  *
  * Build (plain):
@@ -105,6 +106,29 @@ static size_t gen_valid_json(char *buf, size_t cap, unsigned long *rng) {
     return (size_t)snprintf(buf, cap, "{\"%s\":\"%s\"}", key, value);
 }
 
+/* Host-shaped fragments: valid reg-names, ports, IP literals, malformed
+ * percent-encoding, and delimiter/obs-text bytes. Concatenating them exercises
+ * both acceptance paths and the bounded rejection paths of the Host grammar. */
+static size_t gen_host_like(char *buf, size_t cap, unsigned long *rng) {
+    static const char *frags[] = {
+        "example.com", "localhost", "bad_host", "ex%61mple", "%zz", "%6",
+        ":", ":8080", ":abc", "[", "]", "::1", "1::2::3", "not-an-ip",
+        "[::1]", "[v1.fe80::a+en1]", "[fe80::1%25eth0]", "/", "@", " ",
+        "\xC3\xBC", "999.1.1.1", NULL
+    };
+    int n = 0; while (frags[n]) n++;
+    size_t pos = 0;
+    int rounds = (int)(xorshift(rng) % 5) + 1, r;
+    for (r = 0; r < rounds && pos < cap - 32; r++) {
+        const char *f = frags[xorshift(rng) % (unsigned long)n];
+        size_t fl = strlen(f);
+        if (pos + fl >= cap) break;
+        memcpy(buf + pos, f, fl); pos += fl;
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
 /* ── Main ─────────────────────────────────────────────────────────────── */
 
 typedef size_t (*gen_fn)(char *, size_t, unsigned long *);
@@ -126,13 +150,13 @@ int main(int argc, char **argv) {
     sigaction(SIGFPE,  &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
 
-    gen_fn generators[] = { gen_random, gen_json_like, gen_valid_json };
+    gen_fn generators[] = { gen_random, gen_json_like, gen_valid_json, gen_host_like };
     const int n_gen = (int)(sizeof(generators) / sizeof(generators[0]));
-    const char *gen_names[] = { "random bytes", "json-like adversarial", "valid json" };
+    const char *gen_names[] = { "random bytes", "json-like adversarial", "valid json", "host-like adversarial" };
     static const char *keys[] = { "url", "text", "filename", "content" };
 
     long crashes = 0, invariant_fail = 0, ok = 0;
-    long stats[3] = {0, 0, 0};
+    long stats[4] = {0, 0, 0, 0};
     char buf[4096];
     char out[4096];
     char esc[4096];
@@ -216,13 +240,20 @@ int main(int argc, char **argv) {
                 {
                     RequestLine request_line;
                     int vrc = validate_request_head(hdr, pos, &request_line);
-                    if ((vrc != 0 && vrc != REQ_BAD_HEADER_SYNTAX) ||
+                    if ((vrc != 0 && vrc != REQ_BAD_HEADER_SYNTAX && vrc != REQ_BAD_HOST) ||
                         (vrc == 0 &&
                          (strnlen(request_line.method, sizeof(request_line.method)) >= sizeof(request_line.method) ||
                           strnlen(request_line.path, sizeof(request_line.path)) >= sizeof(request_line.path)))) {
                         invariant_fail++;
                         printf("  INVARIANT FAIL (request-head validator) gen=%s\n", gen_names[g]);
                     }
+                }
+            }
+            {
+                int hrc = validate_host_value(buf, len);
+                if (hrc != 0 && hrc != 1) {
+                    invariant_fail++;
+                    printf("  INVARIANT FAIL (host value parser) gen=%s\n", gen_names[g]);
                 }
             }
             {

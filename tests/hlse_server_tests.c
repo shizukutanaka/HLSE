@@ -140,7 +140,7 @@ read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
  * terminator, so `target` is also the complete header-block length. */
 static size_t
 build_padded_get(char *wire, size_t cap, size_t target, int terminate) {
-    static const char prefix[] = "GET /api/v1/health HTTP/1.1\r\nX-Pad: ";
+    static const char prefix[] = "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nX-Pad: ";
     size_t prefix_len = sizeof(prefix) - 1;
     size_t suffix_len = terminate ? 4u : 0u;
     size_t pad;
@@ -415,6 +415,129 @@ static void t_header_syntax_precedes_framing(void) {
     else FAIL("a malformed framing header was silently interpreted as no body or plain chunked");
 }
 
+static void t_host_presence_by_version(void) {
+    static const char missing11[] =
+        "GET /api/v1/health HTTP/1.1\r\n"
+        "\r\n";
+    static const char missing12[] =
+        "GET /api/v1/health HTTP/1.2\r\n"
+        "\r\n";
+    static const char missing10[] =
+        "GET /api/v1/health HTTP/1.0\r\n"
+        "\r\n";
+    char buf[512];
+
+    TEST("host: HTTP/1.1+ requires the field, HTTP/1.0 may omit it");
+    if (read_wire_request(missing11, sizeof(missing11) - 1, buf, sizeof(buf)) == REQ_BAD_HOST &&
+        read_wire_request(missing12, sizeof(missing12) - 1, buf, sizeof(buf)) == REQ_BAD_HOST &&
+        read_wire_request(missing10, sizeof(missing10) - 1, buf, sizeof(buf)) == (int)(sizeof(missing10) - 1)) PASS();
+    else FAIL("Host presence was not distinguished by HTTP minor version");
+}
+
+static void t_host_duplicates_rejected(void) {
+    static const char duplicate11[] =
+        "GET /api/v1/health HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "hOsT: example.com\r\n"
+        "\r\n";
+    static const char duplicate10[] =
+        "GET /api/v1/health HTTP/1.0\r\n"
+        "Host: example.com\r\n"
+        "Host: other.example\r\n"
+        "\r\n";
+    static const char invalid10[] =
+        "GET /api/v1/health HTTP/1.0\r\n"
+        "Host: example.com/evil\r\n"
+        "\r\n";
+    char buf[512];
+
+    TEST("host: duplicate/invalid field lines rejected even in HTTP/1.0");
+    if (read_wire_request(duplicate11, sizeof(duplicate11) - 1, buf, sizeof(buf)) == REQ_BAD_HOST &&
+        read_wire_request(duplicate10, sizeof(duplicate10) - 1, buf, sizeof(buf)) == REQ_BAD_HOST &&
+        read_wire_request(invalid10, sizeof(invalid10) - 1, buf, sizeof(buf)) == REQ_BAD_HOST) PASS();
+    else FAIL("duplicate or invalid Host fields were silently interpreted");
+}
+
+static void t_host_valid_values(void) {
+    static const char *values[] = {
+        "example.com",
+        "example.com \t",
+        "",
+        "example.com:8080",
+        "example.com:",
+        "example.com:65536",
+        "127.0.0.1:8080",
+        "999.1.1.1",
+        "[::1]",
+        "[::1]:8080",
+        "[::ffff:192.0.2.1]",
+        "[v1.fe80::a+en1]",
+        "ex%61mple.com",
+        "bad_host.example",
+        ".example.com",
+        "example.com.",
+        "!$&'()*+,;="
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("host: RFC-valid reg-name/port/IP-literal forms accepted");
+    for (i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char wire[512];
+        char buf[512];
+        int nw = snprintf(wire, sizeof(wire),
+            "GET /api/v1/health HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "\r\n", values[i]);
+        int rc;
+        if (nw < 0 || (size_t)nw >= sizeof(wire)) { ok = 0; break; }
+        rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+        if (rc != nw) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("an RFC-valid Host field value was rejected");
+}
+
+static void t_host_invalid_values(void) {
+    static const char *values[] = {
+        "::1",
+        "[::1",
+        "::1]",
+        "[::1]x",
+        "[not-an-ip]",
+        "[1::2::3]",
+        "[fe80::1%25eth0]",
+        "[v.]",
+        "[v1.]",
+        "example.com:abc",
+        "example.com:12a",
+        "ex%zzmple.com",
+        "ex%6",
+        "example.com/evil",
+        "user@example.com",
+        "example .com",
+        "b\xC3\xBC" "cher.example"
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("host: malformed reg-name/port/IP-literal forms rejected");
+    for (i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char wire[512];
+        char buf[512];
+        int nw = snprintf(wire, sizeof(wire),
+            "GET /api/v1/health HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "\r\n", values[i]);
+        int rc;
+        if (nw < 0 || (size_t)nw >= sizeof(wire)) { ok = 0; break; }
+        rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+        if (rc != REQ_BAD_HOST) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("an invalid Host field value was silently interpreted");
+}
+
 static void t_cl_exact_positive(void) {
     static const char body[] = "{\"url\":\"https://github.com\"}";
     static const char wire[] =
@@ -435,6 +558,7 @@ static void t_cl_exact_positive(void) {
 static void t_cl_ows_positive(void) {
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "content-length:   2 \t\r\n"
         "\r\n"
         "{}";
@@ -449,6 +573,7 @@ static void t_cl_ows_positive(void) {
 static void t_cl_boundary_is_exact(void) {
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Content-Length: 1\r\n"
         "\r\n"
         "{\"url\":\"https://github.com\"}";
@@ -473,6 +598,7 @@ static void t_cl_invalid_forms(void) {
         char buf[512];
         int nw = snprintf(wire, sizeof(wire),
             "POST /api/v1/scan/url HTTP/1.1\r\n"
+            "Host: x\r\n"
             "Content-Length: %s\r\n"
             "\r\n"
             "{}", bad[i]);
@@ -488,12 +614,14 @@ static void t_cl_invalid_forms(void) {
 static void t_cl_duplicates_rejected(void) {
     static const char wire_identical[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Content-Length: 2\r\n"
         "Content-Length: 2\r\n"
         "\r\n"
         "{}";
     static const char wire_conflict[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Content-Length: 1\r\n"
         "Content-Length: 2\r\n"
         "\r\n"
@@ -521,6 +649,7 @@ static void t_cl_decimal_boundaries(void) {
 static void t_cl_incomplete_rejected(void) {
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Content-Length: 3\r\n"
         "\r\n"
         "{}";
@@ -534,6 +663,7 @@ static void t_cl_incomplete_rejected(void) {
 static void t_cl_oversize_no_width_truncation(void) {
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Content-Length: 999999999999999999999999999\r\n"
         "\r\n"
         "{}";
@@ -547,6 +677,7 @@ static void t_cl_oversize_no_width_truncation(void) {
 static void t_cl_similar_header_not_framing(void) {
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "X-Content-Length: 1\r\n"
         "\r\n"
         "{}";
@@ -563,6 +694,7 @@ static void t_te_chunked_decodes_body(void) {
     static const char body[] = "{\"url\":\"https://github.com\"}";
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "tRaNsFeR-EnCoDiNg:  cHuNkEd \t\r\n"
         "\r\n"
         "1c\r\n"
@@ -585,6 +717,7 @@ static void t_te_chunked_split_extensions_trailers(void) {
     static const char body[] = "{\"url\":\"https://github.com\"}";
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "5\r\n"
@@ -609,6 +742,7 @@ static void t_te_overrides_content_length(void) {
     static const char body[] = "{\"url\":\"https://github.com\"}";
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "Content-Length: 65537\r\n"
         "\r\n"
@@ -638,6 +772,7 @@ static void t_te_unsupported_codings_rejected(void) {
         char buf[512];
         int nw = snprintf(wire, sizeof(wire),
             "POST /api/v1/scan/url HTTP/1.1\r\n"
+            "Host: x\r\n"
             "Transfer-Encoding: %s\r\n"
             "\r\n"
             "0\r\n\r\n", values[i]);
@@ -653,27 +788,32 @@ static void t_te_unsupported_codings_rejected(void) {
 static void t_te_invalid_codings_rejected(void) {
     static const char wire_nonfinal[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked, gzip\r\n"
         "\r\n"
         "0\r\n\r\n";
     static const char wire_duplicate[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "0\r\n\r\n";
     static const char wire_params[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked;ext=yes\r\n"
         "\r\n"
         "0\r\n\r\n";
     static const char wire_empty[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: \t\r\n"
         "\r\n"
         "0\r\n\r\n";
     static const char wire_gzip_only[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: gzip\r\n"
         "\r\n"
         "0\r\n\r\n";
@@ -691,16 +831,19 @@ static void t_te_invalid_codings_rejected(void) {
 static void t_te_bad_chunk_framing_rejected(void) {
     static const char wire_bad_size[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "ZZ\r\n{}\r\n0\r\n\r\n";
     static const char wire_bad_data_end[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "2\r\n{}XX0\r\n\r\n";
     static const char wire_bare_lf[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "2\n{}\r\n0\r\n\r\n";
@@ -729,6 +872,7 @@ static void t_te_malformed_trailer_rejected(void) {
         char buf[512];
         int nw = snprintf(wire, sizeof(wire),
             "POST /api/v1/scan/url HTTP/1.1\r\n"
+            "Host: x\r\n"
             "Transfer-Encoding: chunked\r\n"
             "\r\n"
             "2\r\n{}\r\n"
@@ -747,12 +891,14 @@ static void t_te_malformed_trailer_rejected(void) {
 static void t_te_incomplete_chunk_rejected(void) {
     static const char wire_short_data[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "1c\r\n"
         "{\"url";
     static const char wire_short_trailer[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "0\r\n"
@@ -768,12 +914,14 @@ static void t_te_incomplete_chunk_rejected(void) {
 static void t_te_chunk_cap(void) {
     static const char wire[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "10001\r\n"
         "x";
     static const char wire_huge[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\r\n"
@@ -847,6 +995,10 @@ int main(void) {
     t_request_line_length_bounds();
     t_header_field_syntax_validation();
     t_header_syntax_precedes_framing();
+    t_host_presence_by_version();
+    t_host_duplicates_rejected();
+    t_host_valid_values();
+    t_host_invalid_values();
     t_cl_exact_positive();
     t_cl_ows_positive();
     t_cl_boundary_is_exact();

@@ -45,6 +45,10 @@
  *   - Request-line and field-line grammar validated before routing or body
  *     framing: malformed/obsolete field syntax is an explicit 400, an
  *     unsupported HTTP major version is 505, and an overlong target is 414.
+ *   - Host semantics validated before routing: HTTP/1.1-or-later requests
+ *     must carry exactly one syntactically valid Host field. HTTP/1.0 keeps
+ *     its historical absence exemption, but even there duplicate or malformed
+ *     Host fields are explicit 400s rather than ambiguous input.
  *   - Request body capped (MAX_BODY); oversized -> 413.
  *   - Static files served ONLY via a fixed 3-route allowlist -- the request
  *     path is never concatenated into a filesystem path, so directory
@@ -548,7 +552,8 @@ enum {
     REQ_BAD_HEADER_SYNTAX = -10,
     REQ_UNSUPPORTED_HTTP_VERSION = -11,
     REQ_URI_TOO_LONG = -12,
-    REQ_METHOD_NOT_IMPLEMENTED = -13
+    REQ_METHOD_NOT_IMPLEMENTED = -13,
+    REQ_BAD_HOST = -14
 };
 
 /* RFC 9110 token characters, restricted to ASCII so the result is independent
@@ -574,6 +579,7 @@ is_request_line_ws(unsigned char c) {
 typedef struct {
     char method[8];
     char path[1024];
+    int  http_minor;
 } RequestLine;
 
 /* Find the next CRLF in [pos, end). Returns 1 and stores its offset when
@@ -665,6 +671,7 @@ parse_request_line(const char *buf, size_t header_end, RequestLine *out) {
     out->method[token_len[0]] = '\0';
     memcpy(out->path, buf + token_start[1], token_len[1]);
     out->path[token_len[1]] = '\0';
+    out->http_minor = buf[token_start[2] + 7] - '0';
     return (int)(line_end + 2);
 }
 
@@ -717,13 +724,179 @@ validate_field_lines(const char *buf, size_t header_end, size_t pos) {
     return REQ_BAD_HEADER_SYNTAX;
 }
 
+static int
+is_uri_hexdig(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+static int
+is_uri_unreserved(unsigned char c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9')) return 1;
+    return c == '-' || c == '.' || c == '_' || c == '~';
+}
+
+static int
+is_uri_sub_delim(unsigned char c) {
+    return c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' ||
+           c == ')' || c == '*' || c == '+' || c == ',' || c == ';' ||
+           c == '=';
+}
+
+/* RFC 3986 reg-name, including pct-encoding validation. The empty reg-name is
+ * valid: RFC 9112 uses an empty Host value when the target URI has no authority
+ * component, and RFC 9112's reconstruction rules allow a single-purpose server
+ * to supply its configured default authority. */
+static int
+validate_uri_reg_name(const char *value, size_t len) {
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (is_uri_unreserved(c) || is_uri_sub_delim(c)) continue;
+        if (c == '%' && i + 2 < len &&
+            is_uri_hexdig((unsigned char)value[i + 1]) &&
+            is_uri_hexdig((unsigned char)value[i + 2])) {
+            i += 2;
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+/* Validate the inside of an RFC 3986 IP-literal. inet_pton implements the
+ * IPv6address grammar without performing a network lookup; IPvFuture has a
+ * deliberately open-ended versioned form and is validated directly. Zone IDs
+ * remain invalid because RFC 3986 excludes them from URI literals. */
+static int
+validate_ip_literal(const char *value, size_t len) {
+    if (len > 0 && (value[0] == 'v' || value[0] == 'V')) {
+        size_t pos = 1;
+
+        while (pos < len && is_uri_hexdig((unsigned char)value[pos])) pos++;
+        if (pos == 1 || pos >= len || value[pos] != '.') return 0;
+        pos++;
+        if (pos == len) return 0;
+        for (; pos < len; pos++) {
+            unsigned char c = (unsigned char)value[pos];
+            if (!is_uri_unreserved(c) && !is_uri_sub_delim(c) && c != ':') return 0;
+        }
+        return 1;
+    }
+
+    {
+        char literal[64];
+        struct in6_addr addr;
+
+        if (len == 0 || len >= sizeof(literal)) return 0;
+        memcpy(literal, value, len);
+        literal[len] = '\0';
+        return inet_pton(AF_INET6, literal, &addr) == 1;
+    }
+}
+
+/* Validate Host's RFC 9110 grammar, Host = uri-host [ ":" port ], where
+ * uri-host is the RFC 3986 host rule and port is *DIGIT. Outer OWS has already
+ * been removed by the caller. This is deliberately grammar validation rather
+ * than virtual-host routing: the value is not compared with the bind address,
+ * and numeric ports are not interpreted, so RFC-valid forms such as an empty
+ * port stay valid. */
+static int
+validate_host_value(const char *value, size_t len) {
+    size_t i;
+    size_t colon = len;
+    size_t colon_count = 0;
+    size_t host_len;
+
+    if (len == 0) return 1;
+
+    if (value[0] == '[') {
+        size_t close = 1;
+
+        while (close < len && value[close] != ']') close++;
+        if (close == len) return 0;
+        if (!validate_ip_literal(value + 1, close - 1)) return 0;
+        if (close + 1 == len) return 1;
+        if (value[close + 1] != ':') return 0;
+        for (i = close + 2; i < len; i++) {
+            if (value[i] < '0' || value[i] > '9') return 0;
+        }
+        return 1;
+    }
+
+    for (i = 0; i < len; i++) {
+        if (value[i] == ':') {
+            if (colon_count == 0) colon = i;
+            colon_count++;
+        }
+    }
+    if (colon_count > 1) return 0;
+    host_len = colon_count == 1 ? colon : len;
+    if (!validate_uri_reg_name(value, host_len)) return 0;
+    if (colon_count == 1) {
+        for (i = colon + 1; i < len; i++) {
+            if (value[i] < '0' || value[i] > '9') return 0;
+        }
+    }
+    return 1;
+}
+
+/* Enforce the Host multiplicity and value requirements RFC 9112 makes explicit:
+ * an HTTP/1.1 request must not lack Host, and no request may carry more than
+ * one Host field line or a syntactically invalid Host value. HTTP/1.0 keeps its
+ * historical absence exemption. Because this server already treats same-major
+ * HTTP/1.x minor versions as compatible with this wire syntax, the presence
+ * requirement applies to minor versions 1 and above rather than being tied to
+ * the literal 1.1 token. */
+static int
+scan_host(const char *buf, size_t header_end, const RequestLine *request_line) {
+    size_t pos = 0;
+    size_t headers_end;
+    int seen = 0;
+
+    if (header_end < 4) return REQ_BAD_HOST;
+    headers_end = header_end - 4;
+
+    while (pos < headers_end) {
+        size_t eol = pos;
+        size_t line_len;
+        while (eol + 1 < header_end && !(buf[eol] == '\r' && buf[eol + 1] == '\n')) eol++;
+        if (eol + 1 >= header_end) break;
+        line_len = eol - pos;
+
+        if (line_len > 4 && strncasecmp(buf + pos, "Host", 4) == 0 &&
+            buf[pos + 4] == ':') {
+            const char *value = buf + pos + 5;
+            size_t len = line_len - 5;
+            size_t first = 0;
+            size_t end = len;
+
+            if (seen) return REQ_BAD_HOST;
+            seen = 1;
+            while (first < end && (value[first] == ' ' || value[first] == '\t')) first++;
+            while (end > first && (value[end - 1] == ' ' || value[end - 1] == '\t')) end--;
+            if (!validate_host_value(value + first, end - first)) return REQ_BAD_HOST;
+        }
+        pos = eol + 2;
+    }
+
+    if (!seen && request_line->http_minor >= 1) return REQ_BAD_HOST;
+    return 0;
+}
+
 /* Validate the request head before framing fields are interpreted. Returns 0
  * on success and fills `request_line`, or a negative REQ_* classification. */
 static int
 validate_request_head(const char *buf, size_t header_end, RequestLine *request_line) {
     int fields_pos = parse_request_line(buf, header_end, request_line);
+    int line_status;
+
     if (fields_pos < 0) return fields_pos;
-    return validate_field_lines(buf, header_end, (size_t)fields_pos);
+    line_status = validate_field_lines(buf, header_end, (size_t)fields_pos);
+    if (line_status != 0) return line_status;
+    return scan_host(buf, header_end, request_line);
 }
 
 /* Parse one comma-separated transfer-coding entry. The entry has already had
@@ -1258,6 +1431,7 @@ handle_connection(ConnCtx *cx) {
     if (total == REQ_INCOMPLETE_BODY) { send_error(cx, 400, "Bad Request", "incomplete request body"); free(buf); return; }
     if (total == REQ_BAD_REQUEST_LINE) { send_error(cx, 400, "Bad Request", "malformed request line"); free(buf); return; }
     if (total == REQ_BAD_HEADER_SYNTAX) { send_error(cx, 400, "Bad Request", "malformed header field"); free(buf); return; }
+    if (total == REQ_BAD_HOST) { send_error(cx, 400, "Bad Request", "missing or invalid Host"); free(buf); return; }
     if (total == REQ_UNSUPPORTED_HTTP_VERSION) { send_error(cx, 505, "HTTP Version Not Supported", "unsupported HTTP version"); free(buf); return; }
     if (total == REQ_URI_TOO_LONG) { send_error(cx, 414, "URI Too Long", "request target exceeds limit"); free(buf); return; }
     if (total == REQ_METHOD_NOT_IMPLEMENTED) { send_error(cx, 501, "Not Implemented", "method not implemented"); free(buf); return; }

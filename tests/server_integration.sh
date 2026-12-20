@@ -377,6 +377,96 @@ else:
 RAW_GRAMMAR_PY
 }
 
+# Send Host-semantics probes whose exact header presence, multiplicity, and
+# field value are fixed inputs. Expected results are fixed in the checks below;
+# the helper only reports status and body.
+raw_host() {
+  python3 - "$PORT" "$1" <<'RAW_HOST_PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+mode = sys.argv[2]
+
+def wire_for(version=b'HTTP/1.1', hosts=None, target=b'/api/v1/health'):
+    if hosts is None:
+        hosts = [b'Host: example.com']
+    return (b'GET ' + target + b' ' + version + b'\r\n' +
+            b''.join(h + b'\r\n' for h in hosts) +
+            b'Connection: close\r\n\r\n')
+
+if mode == 'missing-11':
+    wire = wire_for(hosts=[])
+elif mode == 'missing-12':
+    wire = wire_for(version=b'HTTP/1.2', hosts=[])
+elif mode == 'missing-10':
+    wire = wire_for(version=b'HTTP/1.0', hosts=[])
+elif mode == 'duplicate-identical':
+    wire = wire_for(hosts=[b'Host: example.com', b'Host: example.com'])
+elif mode == 'duplicate-mixed-case':
+    wire = wire_for(hosts=[b'Host: example.com', b'hOsT: example.com'])
+elif mode == 'duplicate-10':
+    wire = wire_for(version=b'HTTP/1.0', hosts=[b'Host: example.com', b'Host: other.example'])
+elif mode == 'empty':
+    wire = wire_for(hosts=[b'Host:'])
+elif mode == 'empty-ows':
+    wire = wire_for(hosts=[b'Host:  \t'])
+elif mode == 'valid-ipv6':
+    wire = wire_for(hosts=[b'Host: [::ffff:192.0.2.1]:8080'])
+elif mode == 'valid-ipvfuture':
+    wire = wire_for(hosts=[b'Host: [v1.fe80::a+en1]'])
+elif mode == 'valid-percent-port':
+    wire = wire_for(hosts=[b'Host: ex%61mple.com:8080'])
+elif mode == 'invalid-unbracketed-ipv6':
+    wire = wire_for(hosts=[b'Host: ::1'])
+elif mode == 'invalid-open-bracket':
+    wire = wire_for(hosts=[b'Host: [::1'])
+elif mode == 'invalid-bad-ipv6':
+    wire = wire_for(hosts=[b'Host: [1::2::3]'])
+elif mode == 'invalid-port-alpha':
+    wire = wire_for(hosts=[b'Host: example.com:abc'])
+elif mode == 'invalid-bad-percent':
+    wire = wire_for(hosts=[b'Host: ex%zzmple.com'])
+elif mode == 'invalid-slash':
+    wire = wire_for(hosts=[b'Host: example.com/evil'])
+elif mode == 'invalid-userinfo':
+    wire = wire_for(hosts=[b'Host: user@example.com'])
+elif mode == 'invalid-nonascii':
+    wire = wire_for(hosts=['Host: bücher.example'.encode('utf-8')])
+elif mode == 'invalid-internal-space':
+    wire = wire_for(hosts=[b'Host: example .com'])
+elif mode == 'absolute-valid-host':
+    wire = wire_for(hosts=[b'Host: example.com'], target=b'http://example.com/api/v1/health')
+elif mode == 'absolute-missing-host':
+    wire = wire_for(hosts=[], target=b'http://example.com/api/v1/health')
+else:
+    raise SystemExit('unknown raw_host mode')
+
+s = socket.create_connection(('127.0.0.1', port), timeout=3)
+s.sendall(wire)
+s.shutdown(socket.SHUT_WR)
+s.settimeout(3)
+out = b''
+try:
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        out += chunk
+except socket.timeout:
+    pass
+s.close()
+if not out:
+    sys.stdout.write('000 <no-response>')
+else:
+    parts = out.split(b'\r\n\r\n', 1)
+    first = parts[0].split(b'\r\n', 1)[0].split()
+    code = first[1].decode('ascii') if len(first) >= 2 else '000'
+    response_body = parts[1] if len(parts) == 2 else b''
+    sys.stdout.write(code + ' ' + response_body.decode('latin1', 'replace'))
+RAW_HOST_PY
+}
+
 check "health ok"        "$(curl -s $B/api/v1/health)" '"status":"ok"'
 check "version present"  "$(curl -s $B/api/v1/version)" '"version"'
 check "url spoof ISOLATE" \
@@ -440,6 +530,50 @@ check "obs-folded transfer-encoding parameter rejected" \
   "$(raw_grammar hf-obsfold-te-param)" '400 {"error":"malformed header field"}'
 check "bare LF cannot hide content-length framing" \
   "$(raw_grammar hf-lf-hides-cl)" '400 {"error":"malformed header field"}'
+check "host missing in HTTP/1.1 rejected" \
+  "$(raw_host missing-11)" '400 {"error":"missing or invalid Host"}'
+check "host missing in same-major HTTP/1.x rejected" \
+  "$(raw_host missing-12)" '400 {"error":"missing or invalid Host"}'
+check "host missing in HTTP/1.0 remains valid" \
+  "$(raw_host missing-10)" '200 {"status":"ok"'
+check "duplicate identical host fields rejected" \
+  "$(raw_host duplicate-identical)" '400 {"error":"missing or invalid Host"}'
+check "duplicate mixed-case host fields rejected" \
+  "$(raw_host duplicate-mixed-case)" '400 {"error":"missing or invalid Host"}'
+check "duplicate host fields rejected in HTTP/1.0" \
+  "$(raw_host duplicate-10)" '400 {"error":"missing or invalid Host"}'
+check "empty host value remains RFC-valid" \
+  "$(raw_host empty)" '200 {"status":"ok"'
+check "OWS-only host value remains RFC-valid" \
+  "$(raw_host empty-ows)" '200 {"status":"ok"'
+check "IPv6 host literal with port remains valid" \
+  "$(raw_host valid-ipv6)" '200 {"status":"ok"'
+check "IPvFuture host literal remains valid" \
+  "$(raw_host valid-ipvfuture)" '200 {"status":"ok"'
+check "percent-encoded host with port remains valid" \
+  "$(raw_host valid-percent-port)" '200 {"status":"ok"'
+check "unbracketed IPv6 host rejected" \
+  "$(raw_host invalid-unbracketed-ipv6)" '400 {"error":"missing or invalid Host"}'
+check "unclosed host literal rejected" \
+  "$(raw_host invalid-open-bracket)" '400 {"error":"missing or invalid Host"}'
+check "malformed IPv6 host literal rejected" \
+  "$(raw_host invalid-bad-ipv6)" '400 {"error":"missing or invalid Host"}'
+check "nonnumeric host port rejected" \
+  "$(raw_host invalid-port-alpha)" '400 {"error":"missing or invalid Host"}'
+check "bad percent-encoding in host rejected" \
+  "$(raw_host invalid-bad-percent)" '400 {"error":"missing or invalid Host"}'
+check "slash in host value rejected" \
+  "$(raw_host invalid-slash)" '400 {"error":"missing or invalid Host"}'
+check "userinfo in host value rejected" \
+  "$(raw_host invalid-userinfo)" '400 {"error":"missing or invalid Host"}'
+check "raw non-ASCII host value rejected" \
+  "$(raw_host invalid-nonascii)" '400 {"error":"missing or invalid Host"}'
+check "internal whitespace in host value rejected" \
+  "$(raw_host invalid-internal-space)" '400 {"error":"missing or invalid Host"}'
+check "absolute-form with valid host keeps existing routing" \
+  "$(raw_host absolute-valid-host)" '404 {"error":"no such resource"}'
+check "absolute-form without host rejected" \
+  "$(raw_host absolute-missing-host)" '400 {"error":"missing or invalid Host"}'
 check "request header at exact cap accepted" \
   "$(raw_post header-exact-cap)" '200 {"kind":"url"'
 check "request header one byte over cap rejected" \
