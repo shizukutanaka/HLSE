@@ -5,6 +5,30 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`package --manifest` no longer applies the requirements.txt parser to
+  Cargo and Ruby manifests.** Cargo.toml package metadata (including the
+  package's own name) was counted as a dependency while real dependency keys
+  were read with pip syntax; Cargo.lock scanned `name` keys rather than their
+  quoted values; Gemfile dependency lines were not recognized at all; and
+  Gemfile.lock counted both package entries and dependency edges, so one gem
+  could be checked repeatedly. The manifest reader now selects a small
+  line-format extractor for Cargo.toml, Cargo.lock, Gemfile, and Gemfile.lock
+  while leaving the npm/pip paths unchanged. +6 cases (p155).
+- **`--patterns` numeric fields are validated instead of silently becoming
+  different values.** `sscanf` width conversions split overlong integers into
+  separate fields, so `min_suffix=4294967297` was interpreted as a valid
+  one-character suffix requirement and out-of-range scores were clamped to
+  100 or 0. Numeric tokens are now copied without width splitting and parsed
+  with `strtol` range checks; malformed lines are skipped with a warning,
+  while valid boundary values continue to work. +4 cases (p156).
+- **`network`/`audit` resolver exemptions now require complete valid address
+  tokens.** Prefix and substring matching let malformed resolv.conf values
+  such as `10.evil`, `fc00:bogus`, or `2001:3:zzzz` inherit private/special-
+  range trust, and audit treated `8.8.8.8evil` as a well-known resolver
+  because a trusted address was a substring. IPv4/IPv6 candidates are now
+  validated with `inet_pton` (a text conversion, not a network operation),
+  including nonempty IPv6 scope suffixes, before any exact-address or range
+  exemption applies. +6 cases (p157).
 - **`scan` no longer loses ordinary delimited secrets split across its
   4095-byte read chunks.** A minified bundle or generated single-line file
   could place only the first few bytes of a credential in one `fgets` chunk

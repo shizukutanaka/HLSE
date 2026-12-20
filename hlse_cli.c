@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <limits.h>
 #include <math.h>
 
 #include "hlse_core.h"   /* Verdict, ScanResult, public API declarations */
@@ -852,15 +853,69 @@ patterns_charset_from_name(const char *name, HlseCharset *out) {
     return 0;
 }
 
+/* Copy the next whitespace-delimited token without scanf's width-splitting
+ * behaviour: with a width conversion, an overlong integer can be split into
+ * two fields and the first fragment can then be interpreted as a different,
+ * valid value. Returns 1 on a complete token, 0 when none exists, and -1 when
+ * the token cannot fit the destination and is therefore malformed. */
+static int
+patterns_next_token(const char **pp, char *out, size_t outcap) {
+    const char *p = *pp;
+    size_t n = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '\n' || *p == '\r') return 0;
+    while (p[n] && p[n] != ' ' && p[n] != '\t' &&
+           p[n] != '\n' && p[n] != '\r') {
+        if (n + 1 < outcap) out[n] = p[n];
+        n++;
+    }
+    *pp = p + n;
+    if (n >= outcap) {
+        out[0] = '\0';
+        return -1;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+static int
+patterns_parse_long(const char *token, long min, long max, long *out) {
+    char *end = NULL;
+    long value;
+    errno = 0;
+    value = strtol(token, &end, 10);
+    if (errno == ERANGE || end == token || *end != '\0' ||
+        value < min || value > max)
+        return 0;
+    *out = value;
+    return 1;
+}
+
 static int
 patterns_load_secret_line(const char *path, int lineno, const char *rest) {
-    char prefix[32], charset_name[16], label[256];
-    int min_suffix = 0, score = 0, consumed = 0;
+    char prefix[32], min_token[32], charset_name[16], score_token[32];
+    char label[256];
+    const char *lp = rest;
+    long min_suffix = 0, score = 0;
     HlseCharset cs;
-    if (sscanf(rest, "%31s %d %15s %d %n", prefix, &min_suffix,
-               charset_name, &score, &consumed) != 4) {
+    if (patterns_next_token(&lp, prefix, sizeof(prefix)) != 1 ||
+        patterns_next_token(&lp, min_token, sizeof(min_token)) != 1 ||
+        patterns_next_token(&lp, charset_name, sizeof(charset_name)) != 1 ||
+        patterns_next_token(&lp, score_token, sizeof(score_token)) != 1) {
         fprintf(stderr, "hlse: warning: %s:%d: malformed SECRET line, "
                 "skipped\n", path, lineno);
+        return 0;
+    }
+    if (!patterns_parse_long(min_token, 1, INT_MAX, &min_suffix)) {
+        fprintf(stderr, "hlse: warning: %s:%d: invalid min_suffix '%s' "
+                "(expected 1..%d), skipped\n",
+                path, lineno, min_token, INT_MAX);
+        return 0;
+    }
+    if (!patterns_parse_long(score_token, 0, 100, &score)) {
+        fprintf(stderr, "hlse: warning: %s:%d: invalid score '%s' "
+                "(expected 0..100), skipped\n",
+                path, lineno, score_token);
         return 0;
     }
     if (!patterns_charset_from_name(charset_name, &cs)) {
@@ -870,7 +925,6 @@ patterns_load_secret_line(const char *path, int lineno, const char *rest) {
         return 0;
     }
     {
-        const char *lp = rest + consumed;
         size_t n;
         while (*lp == ' ' || *lp == '\t') lp++;
         snprintf(label, sizeof(label), "%s", lp);
@@ -883,8 +937,8 @@ patterns_load_secret_line(const char *path, int lineno, const char *rest) {
             return 0;
         }
     }
-    if (!hlse_register_custom_secret_pattern(prefix, min_suffix, cs,
-                                              label, score)) {
+    if (!hlse_register_custom_secret_pattern(prefix, (int)min_suffix, cs,
+                                              label, (int)score)) {
         fprintf(stderr, "hlse: warning: %s:%d: pattern rejected (bad field "
                 "or registry full), skipped\n", path, lineno);
         return 0;
@@ -1052,6 +1106,177 @@ manifest_name_pip(const char *line, char *out, size_t outcap) {
         out[n++] = *s++;
     out[n] = '\0';
     return n > 0;
+}
+
+/* Manifest syntax differs by ecosystem even though the detector behind them
+ * is the same. The lockfile forms are distinct from their edit-time manifests:
+ * Cargo.lock stores the package name as a quoted VALUE after `name =`, while
+ * Gemfile.lock stores it as a four-space key inside each `specs:` section. */
+typedef enum {
+    MANIFEST_FMT_PIP,
+    MANIFEST_FMT_NPM,
+    MANIFEST_FMT_CARGO_TOML,
+    MANIFEST_FMT_CARGO_LOCK,
+    MANIFEST_FMT_GEMFILE,
+    MANIFEST_FMT_GEMFILE_LOCK
+} ManifestFormat;
+
+static ManifestFormat
+manifest_format_for(const char *path, const char *eco) {
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    if (strcmp(eco, "npm") == 0) return MANIFEST_FMT_NPM;
+    if (strcmp(eco, "cargo") == 0)
+        return strcmp(b, "Cargo.lock") == 0
+            ? MANIFEST_FMT_CARGO_LOCK : MANIFEST_FMT_CARGO_TOML;
+    if (strcmp(eco, "gem") == 0)
+        return strcmp(b, "Gemfile.lock") == 0
+            ? MANIFEST_FMT_GEMFILE_LOCK : MANIFEST_FMT_GEMFILE;
+    return MANIFEST_FMT_PIP;
+}
+
+static int
+manifest_ends_with(const char *s, const char *suffix) {
+    size_t sl = strlen(s), nl = strlen(suffix);
+    return sl >= nl && strcmp(s + sl - nl, suffix) == 0;
+}
+
+/* A Cargo dependency table is [dependencies], [dev-dependencies],
+ * [build-dependencies], [workspace.dependencies], or the matching
+ * target-specific forms. Whitespace inside a dotted TOML key is insignificant,
+ * so compare a compacted copy of the section name. */
+static int
+manifest_cargo_dependency_section(const char *line) {
+    char sec[128];
+    const char *s = line, *end;
+    size_t n = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '[' || s[1] == '[') return 0;
+    end = strchr(s + 1, ']');
+    if (!end) return 0;
+    for (s++; s < end && n + 1 < sizeof(sec); s++) {
+        if (*s != ' ' && *s != '\t') sec[n++] = *s;
+    }
+    sec[n] = '\0';
+    if (strcmp(sec, "dependencies") == 0 ||
+        strcmp(sec, "dev-dependencies") == 0 ||
+        strcmp(sec, "build-dependencies") == 0 ||
+        strcmp(sec, "workspace.dependencies") == 0)
+        return 1;
+    return strncmp(sec, "target.", 7) == 0 &&
+           (manifest_ends_with(sec, ".dependencies") ||
+            manifest_ends_with(sec, ".dev-dependencies") ||
+            manifest_ends_with(sec, ".build-dependencies"));
+}
+
+/* Copy a single- or double-quoted scalar. Manifest package names cannot use
+ * escape sequences in practice, and accepting the raw contents here is safer
+ * than dropping the entry silently because of punctuation around it. */
+static int
+manifest_copy_quoted(const char *p, char *out, size_t outcap) {
+    char quote;
+    size_t n = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"' && *p != '\'') return 0;
+    quote = *p++;
+    while (*p && *p != quote && *p != '\n' && *p != '\r' && n + 1 < outcap)
+        out[n++] = *p++;
+    out[n] = '\0';
+    return n > 0 && *p == quote;
+}
+
+/* Extract a dependency key from a Cargo.toml line while inside a dependency
+ * section. *in_deps carries the section state across physical lines. */
+static int
+manifest_name_cargo_toml(const char *line, int *in_deps,
+                         char *out, size_t outcap) {
+    const char *s = line;
+    const char *key_end;
+    size_t n = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '[') {
+        *in_deps = manifest_cargo_dependency_section(s);
+        return 0;
+    }
+    if (!*in_deps || *s == '\0' || *s == '\n' || *s == '\r' || *s == '#')
+        return 0;
+    if (*s == '"' || *s == '\'') {
+        const char *q = s + 1;
+        while (*q && *q != *s && *q != '\n' && *q != '\r' && n + 1 < outcap)
+            out[n++] = *q++;
+        out[n] = '\0';
+        if (*q != *s || n == 0) return 0;
+        key_end = q + 1;
+    } else {
+        const char *q = s;
+        while ((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') ||
+               (*q >= '0' && *q <= '9') || *q == '_' || *q == '-') {
+            if (n + 1 < outcap) out[n++] = *q;
+            q++;
+        }
+        out[n] = '\0';
+        if (n == 0) return 0;
+        key_end = q;
+    }
+    while (*key_end == ' ' || *key_end == '\t') key_end++;
+    return *key_end == '=';
+}
+
+/* In Cargo.lock, dependency package names are values (`name = "serde"`),
+ * not keys. State is set by each [[package]] table header. */
+static int
+manifest_name_cargo_lock(const char *line, int *in_deps,
+                         char *out, size_t outcap) {
+    const char *s = line, *eq;
+    while (*s == ' ' || *s == '\t') s++;
+    if (strncmp(s, "[[", 2) == 0) {
+        *in_deps = strncmp(s, "[[package]]", 11) == 0 &&
+                   (s[11] == '\0' || s[11] == '\n' || s[11] == '\r' ||
+                    s[11] == ' ' || s[11] == '\t' || s[11] == '#');
+        return 0;
+    }
+    if (!*in_deps || strncmp(s, "name", 4) != 0 ||
+        (s[4] != ' ' && s[4] != '\t' && s[4] != '='))
+        return 0;
+    eq = strchr(s + 4, '=');
+    if (!eq) return 0;
+    return manifest_copy_quoted(eq + 1, out, outcap);
+}
+
+/* Gemfile dependency lines are `gem "name"` or `gem 'name'`; every other
+ * keyword (source, group, gemspec, eval_gemfile) is not itself a package. */
+static int
+manifest_name_gemfile(const char *line, char *out, size_t outcap) {
+    const char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (strncmp(s, "gem", 3) != 0 || (s[3] != ' ' && s[3] != '\t'))
+        return 0;
+    return manifest_copy_quoted(s + 3, out, outcap);
+}
+
+/* Gemfile.lock package entries are exactly four spaces deep under a specs:
+ * section. Deeper lines are dependency edges of those entries and are already
+ * represented by their own four-space package entry, so scanning only depth
+ * one avoids counting the same package once per edge. */
+static int
+manifest_name_gemfile_lock(const char *line, int *in_deps,
+                           char *out, size_t outcap) {
+    const char *s;
+    size_t n = 0;
+    if (strncmp(line, "  specs:", 8) == 0) {
+        *in_deps = 1;
+        return 0;
+    }
+    if (*line && *line != ' ' && *line != '\t') *in_deps = 0;
+    if (!*in_deps || strncmp(line, "    ", 4) != 0 || line[4] == ' ')
+        return 0;
+    s = line + 4;
+    while (((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') ||
+            (*s >= '0' && *s <= '9') || *s == '.' || *s == '_' || *s == '-') &&
+           n + 1 < outcap)
+        out[n++] = *s++;
+    out[n] = '\0';
+    return n > 0 && (*s == ' ' || *s == '(');
 }
 
 /* Extract the next npm dependency name at/after *cursor, tracking whether we
@@ -2965,6 +3190,7 @@ cmd_package(int argc, char **argv, int idx, const CliOpts *o) {
         const char *mpath, *eco;
         FILE *mf;
         char line[4096];
+        ManifestFormat mfmt;
         int in_deps = 0, checked = 0, threats = 0, gate_hits = 0;
         int max_score = 0, lineno = 0, at_bol = 1;
         if (argc < idx + 3) {
@@ -2985,10 +3211,11 @@ cmd_package(int argc, char **argv, int idx, const CliOpts *o) {
                     mpath, strerror(errno));
             return 2;
         }
+        mfmt = manifest_format_for(mpath, eco);
         while (fgets(line, sizeof(line), mf)) {
             char name[128];
             const char *cursor = line;
-            int is_npm = (strcmp(eco, "npm") == 0);
+            int is_npm = (mfmt == MANIFEST_FMT_NPM);
             size_t line_len;
             if (is_npm) {
                 /* Compact JSON is valid as one physical line, and every
@@ -3011,6 +3238,17 @@ cmd_package(int argc, char **argv, int idx, const CliOpts *o) {
                 int got;
                 if (is_npm)
                     got = manifest_name_npm(&cursor, &in_deps, name, sizeof(name));
+                else if (mfmt == MANIFEST_FMT_CARGO_TOML)
+                    got = manifest_name_cargo_toml(line, &in_deps,
+                                                   name, sizeof(name));
+                else if (mfmt == MANIFEST_FMT_CARGO_LOCK)
+                    got = manifest_name_cargo_lock(line, &in_deps,
+                                                   name, sizeof(name));
+                else if (mfmt == MANIFEST_FMT_GEMFILE)
+                    got = manifest_name_gemfile(line, name, sizeof(name));
+                else if (mfmt == MANIFEST_FMT_GEMFILE_LOCK)
+                    got = manifest_name_gemfile_lock(line, &in_deps,
+                                                     name, sizeof(name));
                 else
                     got = manifest_name_pip(line, name, sizeof(name));
                 if (!got || name[0] == '\0') break;

@@ -7552,6 +7552,158 @@ echo "$P154_BENIGN" | grep -q "(2 packages checked, 0 typosquat risks)" \
     || check "p154: benign boundary manifest really checks both packages" "0" "1"
 rm -rf "$P154_DIR"
 
+# ─── P155: ecosystem-specific manifest extraction ─────────────────────────
+# requirements-style extraction used to run for cargo/gem too. That treated
+# Cargo.toml metadata as a dependency, missed quoted TOML keys and every
+# Cargo.lock package value, missed Gemfile `gem "name"` entries, and counted
+# Gemfile.lock dependency edges as duplicate packages. Each positive probe is
+# paired with a benign/control form so it cannot pass vacuously.
+P155_DIR=$(mktemp -d)
+
+cat > "$P155_DIR/Cargo.toml" <<'CARGOEOF'
+[package]
+name = "serdee"
+version = "0.1.0"
+
+[dependencies]
+serde = "1"
+CARGOEOF
+P155_OUT=$(./hlse_core package --manifest "$P155_DIR/Cargo.toml" 2>/dev/null || true)
+echo "$P155_OUT" | grep -q "(1 packages checked, 0 typosquat risks)" \
+    && check "p155: Cargo.toml package metadata is not scanned as a dependency" "0" "0" \
+    || check "p155: Cargo.toml package metadata is not scanned as a dependency" "0" "1"
+
+printf '[dependencies]\n"serdee" = "1"\n' > "$P155_DIR/quoted.toml"
+P155_OUT=$(./hlse_core package --manifest "$P155_DIR/quoted.toml" cargo 2>/dev/null || true)
+echo "$P155_OUT" | grep -q "serdee (cargo)" \
+    && check "p155: quoted Cargo.toml dependency key is scanned" "0" "0" \
+    || check "p155: quoted Cargo.toml dependency key is scanned" "0" "1"
+
+cat > "$P155_DIR/Cargo.lock" <<'LOCKEOF'
+version = 3
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+
+[[package]]
+name = "serdee"
+version = "1.0.0"
+LOCKEOF
+P155_OUT=$(./hlse_core package --manifest "$P155_DIR/Cargo.lock" 2>/dev/null || true)
+echo "$P155_OUT" | grep -q "serdee (cargo)" \
+    && echo "$P155_OUT" | grep -q "1 suspicious package(s) of 2 checked" \
+    && check "p155: Cargo.lock scans package-name values once each" "0" "0" \
+    || check "p155: Cargo.lock scans package-name values once each" "0" "1"
+
+cat > "$P155_DIR/Gemfile" <<'GEMEOF'
+source "https://rubygems.org"
+
+gem "rails"
+gem "railz"
+GEMEOF
+P155_OUT=$(./hlse_core package --manifest "$P155_DIR/Gemfile" 2>/dev/null || true)
+echo "$P155_OUT" | grep -q "railz (gem)" \
+    && echo "$P155_OUT" | grep -q "1 suspicious package(s) of 2 checked" \
+    && check "p155: Gemfile scans quoted gem names" "0" "0" \
+    || check "p155: Gemfile scans quoted gem names" "0" "1"
+
+printf 'source "https://rubygems.org"\ngem "rails"\n' > "$P155_DIR/clean.gemfile"
+P155_OUT=$(./hlse_core package --manifest "$P155_DIR/clean.gemfile" gem 2>/dev/null || true)
+echo "$P155_OUT" | grep -q "(1 packages checked, 0 typosquat risks)" \
+    && check "p155: benign Gemfile checks one exact gem without a false positive" "0" "0" \
+    || check "p155: benign Gemfile checks one exact gem without a false positive" "0" "1"
+
+cat > "$P155_DIR/Gemfile.lock" <<'GEMLOCKEOF'
+GEM
+  specs:
+    rails (7.1.0)
+      actionpack (= 7.1.0)
+    railz (7.1.0)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  rails
+  railz
+GEMLOCKEOF
+P155_OUT=$(./hlse_core package --manifest "$P155_DIR/Gemfile.lock" 2>/dev/null || true)
+echo "$P155_OUT" | grep -q "railz (gem)" \
+    && echo "$P155_OUT" | grep -q "1 suspicious package(s) of 2 checked" \
+    && check "p155: Gemfile.lock scans specs once, not dependency edges" "0" "0" \
+    || check "p155: Gemfile.lock scans specs once, not dependency edges" "0" "1"
+rm -rf "$P155_DIR"
+
+# ─── P156: --patterns numeric fields must not wrap or clamp silently ──────
+# scanf("%d") accepted the low 32 bits of an overlong integer: min_suffix
+# 4294967297 became 1, so a one-character token was treated as satisfying a
+# four-billion-character policy. Out-of-range scores likewise became 100 or
+# 0 without a warning. Strict range rejection plus valid controls pins both
+# directions.
+P156_PAT=$(mktemp)
+printf 'SECRET BIGK_ 4294967297 alnum 80 Test Key\n' > "$P156_PAT"
+P156_OUT=$(./hlse_core --patterns "$P156_PAT" secret 'x=BIGK_a' 2>&1 || true)
+echo "$P156_OUT" | grep -q "invalid min_suffix" \
+    && ! echo "$P156_OUT" | grep -q "Test Key found" \
+    && check "p156: overlong min_suffix is rejected instead of wrapping to 1" "0" "0" \
+    || check "p156: overlong min_suffix is rejected instead of wrapping to 1" "0" "1"
+
+printf 'SECRET BIGK_ 1 alnum 80 Test Key\n' > "$P156_PAT"
+./hlse_core --patterns "$P156_PAT" secret 'x=BIGK_a' >/dev/null 2>&1 && rc=0 || rc=$?
+check "p156: valid min_suffix control still detects the custom token" "1" "$rc"
+
+printf 'SECRET SCK_ 2 alnum 101 Test Key\n' > "$P156_PAT"
+P156_OUT=$(./hlse_core --patterns "$P156_PAT" secret 'x=SCK_ab' 2>&1 || true)
+echo "$P156_OUT" | grep -q "invalid score" \
+    && ! echo "$P156_OUT" | grep -q "Test Key found" \
+    && check "p156: out-of-range score is rejected instead of clamping to 100" "0" "0" \
+    || check "p156: out-of-range score is rejected instead of clamping to 100" "0" "1"
+
+printf 'SECRET SCK_ 2 alnum 100 Test Key\n' > "$P156_PAT"
+./hlse_core --patterns "$P156_PAT" secret 'x=SCK_ab' >/dev/null 2>&1 && rc=0 || rc=$?
+check "p156: boundary-valid score 100 control still detects the custom token" "1" "$rc"
+rm -f "$P156_PAT"
+
+# ─── P157: resolver exemptions require a complete valid IP token ──────────
+# N3/A3 previously matched textual prefixes or substrings, so malformed
+# resolv.conf values such as "10.evil" and "8.8.8.8evil" inherited private or
+# well-known-resolver exemptions and disappeared. Valid private/local control
+# addresses must remain exempt while malformed values stay visible.
+if unshare -rm true >/dev/null 2>&1; then
+    P157_RESOLV=$(mktemp)
+    printf '%s\n' 'nameserver 10.0.0.1' 'nameserver fd00::1' > "$P157_RESOLV"
+    P157_OUT=$(P157_RESOLV="$P157_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P157_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P157_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network' 2>&1 || true)
+    echo "$P157_OUT" | grep -q "N3: Unfamiliar DNS resolver" && rc=1 || rc=0
+    check "p157: valid private IPv4/IPv6 resolvers remain exempt" "0" "$rc"
+
+    for bad in '10.evil' 'fc00:bogus' '2001:3:zzzz'; do
+        printf 'nameserver %s\n' "$bad" > "$P157_RESOLV"
+        P157_OUT=$(P157_RESOLV="$P157_RESOLV" unshare -rm sh -c \
+            'mount --bind "$P157_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P157_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core network' 2>&1 || true)
+        echo "$P157_OUT" | grep -qF "N3: Unfamiliar DNS resolver: $bad" \
+            && check "p157: malformed resolver $bad stays visible in network" "0" "0" \
+            || check "p157: malformed resolver $bad stays visible in network" "0" "1"
+    done
+
+    printf '%s\n' 'nameserver 8.8.8.8' > "$P157_RESOLV"
+    P157_OUT=$(P157_RESOLV="$P157_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P157_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P157_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core audit' 2>&1 || true)
+    echo "$P157_OUT" | grep -q "A3: Custom nameserver" && rc=1 || rc=0
+    check "p157: valid well-known resolver remains exempt in audit" "0" "$rc"
+
+    printf '%s\n' 'nameserver 8.8.8.8evil' > "$P157_RESOLV"
+    P157_OUT=$(P157_RESOLV="$P157_RESOLV" unshare -rm sh -c \
+        'mount --bind "$P157_RESOLV" /etc/resolv.conf 2>/dev/null || exit 42; cmp -s "$P157_RESOLV" /etc/resolv.conf || exit 42; ./hlse_core audit' 2>&1 || true)
+    echo "$P157_OUT" | grep -qF "A3: Custom nameserver: 8.8.8.8evil" \
+        && check "p157: malformed resolver does not inherit audit's well-known exemption" "0" "0" \
+        || check "p157: malformed resolver does not inherit audit's well-known exemption" "0" "1"
+    rm -f "$P157_RESOLV"
+else
+    echo "  NOTE: unshare unavailable — p157 resolver-validation SKIPPED."
+fi
+
 # ─── results ────────────────────────────────────────────────────────────
 
 echo ""
