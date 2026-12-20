@@ -42,6 +42,9 @@
  *   - Request header block capped (MAX_HEADER); oversized -> 431.
  *   - EOF before the complete header block is an explicit 400, not a
  *     truncated request dispatched as if it were complete.
+ *   - Request-line and field-line grammar validated before routing or body
+ *     framing: malformed/obsolete field syntax is an explicit 400, an
+ *     unsupported HTTP major version is 505, and an overlong target is 414.
  *   - Request body capped (MAX_BODY); oversized -> 413.
  *   - Static files served ONLY via a fixed 3-route allowlist -- the request
  *     path is never concatenated into a filesystem path, so directory
@@ -540,7 +543,12 @@ enum {
     REQ_BAD_TRANSFER_ENCODING = -5,
     REQ_UNSUPPORTED_TRANSFER_ENCODING = -6,
     REQ_HEADER_TOO_LARGE = -7,
-    REQ_INCOMPLETE_HEADERS = -8
+    REQ_INCOMPLETE_HEADERS = -8,
+    REQ_BAD_REQUEST_LINE = -9,
+    REQ_BAD_HEADER_SYNTAX = -10,
+    REQ_UNSUPPORTED_HTTP_VERSION = -11,
+    REQ_URI_TOO_LONG = -12,
+    REQ_METHOD_NOT_IMPLEMENTED = -13
 };
 
 /* RFC 9110 token characters, restricted to ASCII so the result is independent
@@ -552,6 +560,170 @@ is_token_char(unsigned char c) {
     return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
            c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
            c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+}
+
+/* Whitespace that RFC 9112 permits a lenient request-line parser to treat as
+ * a separator: SP, HTAB, VT, FF, or bare CR. LF is deliberately absent --
+ * it is not in that list, and treating it as whitespace makes line boundaries
+ * ambiguous for downstream recipients. */
+static int
+is_request_line_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r';
+}
+
+typedef struct {
+    char method[8];
+    char path[1024];
+} RequestLine;
+
+/* Find the next CRLF in [pos, end). Returns 1 and stores its offset when
+ * found. Header completeness has already been established by the caller, but
+ * all parsing remains explicitly bounded because the input is attacker-controlled
+ * octets, not a trusted C string. */
+static int
+find_crlf(const char *buf, size_t pos, size_t end, size_t *out) {
+    while (pos + 1 < end) {
+        if (buf[pos] == '\r' && buf[pos + 1] == '\n') {
+            *out = pos;
+            return 1;
+        }
+        pos++;
+    }
+    return 0;
+}
+
+/* Parse and validate the request line, using only the whitespace leniency
+ * RFC 9112 explicitly permits. Unlike sscanf, this requires exactly three
+ * whitespace-delimited words: method, request-target, and HTTP-version. That
+ * prevents a missing version, an extra word, or whitespace embedded in the
+ * target from being silently autocorrected into a different request. A valid
+ * HTTP/1.x version is accepted; other syntactically valid major versions are
+ * distinguished so the caller can answer 505 rather than execute an HTTP/1.x
+ * route for a protocol it does not implement. */
+static int
+parse_request_line(const char *buf, size_t header_end, RequestLine *out) {
+    size_t pos = 0;
+    size_t line_end = 0;
+    size_t end;
+    size_t cursor;
+    size_t token_start[3] = {0, 0, 0};
+    size_t token_len[3] = {0, 0, 0};
+    int tokens = 0;
+    size_t i;
+
+    /* RFC 9112 robustness exception: ignore empty CRLF lines before the
+     * request-line. Only truly empty lines are skipped; whitespace-preceded
+     * input is not a request line and is rejected below. */
+    while (pos + 1 < header_end && buf[pos] == '\r' && buf[pos + 1] == '\n') pos += 2;
+    if (!find_crlf(buf, pos, header_end, &line_end)) return REQ_BAD_REQUEST_LINE;
+    end = line_end;
+    cursor = pos;
+
+    for (;;) {
+        while (cursor < end && is_request_line_ws((unsigned char)buf[cursor])) cursor++;
+        if (cursor >= end) break;
+        if (tokens >= 3) return REQ_BAD_REQUEST_LINE;
+        token_start[tokens] = cursor;
+        while (cursor < end && !is_request_line_ws((unsigned char)buf[cursor])) cursor++;
+        token_len[tokens] = cursor - token_start[tokens];
+        tokens++;
+    }
+    if (tokens != 3) return REQ_BAD_REQUEST_LINE;
+
+    /* method = token. A syntactically valid method longer than this server's
+     * fixed method representation is explicitly unimplemented rather than
+     * silently truncated into another token. */
+    if (token_len[0] == 0) return REQ_BAD_REQUEST_LINE;
+    for (i = 0; i < token_len[0]; i++) {
+        if (!is_token_char((unsigned char)buf[token_start[0] + i]))
+            return REQ_BAD_REQUEST_LINE;
+    }
+    if (token_len[0] >= sizeof(out->method)) return REQ_METHOD_NOT_IMPLEMENTED;
+
+    /* No whitespace can occur inside the second token by construction. Control
+     * characters other than the RFC-permitted separators are not part of a URI
+     * request-target; in particular bare LF must never help delineate tokens. */
+    if (token_len[1] == 0) return REQ_BAD_REQUEST_LINE;
+    for (i = 0; i < token_len[1]; i++) {
+        unsigned char c = (unsigned char)buf[token_start[1] + i];
+        if (c < 0x20 || c == 0x7f) return REQ_BAD_REQUEST_LINE;
+    }
+    if (token_len[1] >= sizeof(out->path)) return REQ_URI_TOO_LONG;
+
+    /* HTTP-version = HTTP-name "/" DIGIT "." DIGIT, case-sensitive. Same-major
+     * HTTP/1.x versions share this wire syntax; a different major version is
+     * a valid version token for a protocol this server does not implement. */
+    if (token_len[2] != 8 ||
+        memcmp(buf + token_start[2], "HTTP/", 5) != 0 ||
+        buf[token_start[2] + 5] < '0' || buf[token_start[2] + 5] > '9' ||
+        buf[token_start[2] + 6] != '.' ||
+        buf[token_start[2] + 7] < '0' || buf[token_start[2] + 7] > '9')
+        return REQ_BAD_REQUEST_LINE;
+    if (buf[token_start[2] + 5] != '1') return REQ_UNSUPPORTED_HTTP_VERSION;
+
+    memcpy(out->method, buf + token_start[0], token_len[0]);
+    out->method[token_len[0]] = '\0';
+    memcpy(out->path, buf + token_start[1], token_len[1]);
+    out->path[token_len[1]] = '\0';
+    return (int)(line_end + 2);
+}
+
+/* Validate the generic field-line grammar before any field value is interpreted
+ * for framing. Each line must be token ':' value; whitespace before the colon,
+ * obsolete line folding, missing colons, invalid field-name characters, and
+ * control octets in the value are rejected instead of being ignored or read as
+ * a different header. Rejecting all leading-whitespace lines is one of the two
+ * behaviors RFC 9112 permits for both obs-fold and whitespace before the first
+ * header field. The single-line helper is shared with chunked trailer parsing:
+ * trailer values are discarded, but their field-line grammar still determines
+ * whether the request itself is syntactically valid. */
+static int
+validate_one_field_line(const char *line, size_t len) {
+    size_t i;
+    size_t value_pos;
+
+    if (len == 0 || line[0] == ' ' || line[0] == '\t') return REQ_BAD_HEADER_SYNTAX;
+
+    i = 0;
+    while (i < len && is_token_char((unsigned char)line[i])) i++;
+    if (i == 0 || i >= len || line[i] != ':') return REQ_BAD_HEADER_SYNTAX;
+
+    for (value_pos = i + 1; value_pos < len; value_pos++) {
+        unsigned char c = (unsigned char)line[value_pos];
+        if (c == '\t' || c == ' ' || (c >= 0x21 && c <= 0x7e) || c >= 0x80)
+            continue;
+        return REQ_BAD_HEADER_SYNTAX;
+    }
+    return 0;
+}
+
+static int
+validate_field_lines(const char *buf, size_t header_end, size_t pos) {
+    while (pos < header_end) {
+        size_t eol;
+        size_t line_len;
+        int line_status;
+
+        if (!find_crlf(buf, pos, header_end, &eol)) return REQ_BAD_HEADER_SYNTAX;
+        line_len = eol - pos;
+        if (line_len == 0) {
+            if (eol + 2 == header_end) return 0;
+            return REQ_BAD_HEADER_SYNTAX;
+        }
+        line_status = validate_one_field_line(buf + pos, line_len);
+        if (line_status != 0) return line_status;
+        pos = eol + 2;
+    }
+    return REQ_BAD_HEADER_SYNTAX;
+}
+
+/* Validate the request head before framing fields are interpreted. Returns 0
+ * on success and fills `request_line`, or a negative REQ_* classification. */
+static int
+validate_request_head(const char *buf, size_t header_end, RequestLine *request_line) {
+    int fields_pos = parse_request_line(buf, header_end, request_line);
+    if (fields_pos < 0) return fields_pos;
+    return validate_field_lines(buf, header_end, (size_t)fields_pos);
 }
 
 /* Parse one comma-separated transfer-coding entry. The entry has already had
@@ -849,6 +1021,8 @@ decode_chunked_body(int fd, char *buf, size_t cap,
                     buf[outpos] = '\0';
                     return (int)outpos;
                 }
+                if (validate_one_field_line(line, line_len) != 0)
+                    return REQ_BAD_HEADER_SYNTAX;
                 trailer_total += line_len + 2;
                 if (trailer_total > (size_t)MAX_HEADER) return REQ_BAD_TRANSFER_ENCODING;
             }
@@ -962,11 +1136,15 @@ scan_content_length(const char *buf, size_t header_end, size_t *out) {
  * Transfer-Encoding, reads are limited to the declared body length; bytes
  * already coalesced past that boundary are cut off before dispatch so the
  * parsed body can never be longer than Content-Length. With neither framing
- * field the request has no body, as HTTP framing specifies. EOF before the
- * header terminator is not end-of-message: a nonempty partial header block is
- * rejected explicitly, while a zero-byte close still means no request was sent. */
+ * field the request has no body, as HTTP framing specifies. The request line
+ * and every field line are validated before Transfer-Encoding or
+ * Content-Length is interpreted, so obsolete folding, whitespace before a
+ * colon, embedded control octets, or a missing/garbage version cannot silently
+ * change which request is dispatched. EOF before the header terminator is not
+ * end-of-message: a nonempty partial header block is rejected explicitly,
+ * while a zero-byte close still means no request was sent. */
 static int
-read_request(int fd, char *buf, size_t cap) {
+read_request(int fd, char *buf, size_t cap, RequestLine *request_line) {
     size_t total = 0;
     size_t header_end = 0;
     size_t content_length = 0;
@@ -1011,6 +1189,10 @@ read_request(int fd, char *buf, size_t cap) {
                 header_end = (size_t)(sep - buf) + 4;
                 if (header_end > header_limit) return REQ_HEADER_TOO_LARGE;
                 have_headers = 1;
+                {
+                    int head_status = validate_request_head(buf, header_end, request_line);
+                    if (head_status != 0) return head_status;
+                }
                 te_status = scan_transfer_encoding(buf, header_end);
                 if (te_status == REQ_BAD_TRANSFER_ENCODING) return REQ_BAD_TRANSFER_ENCODING;
                 if (te_status == REQ_UNSUPPORTED_TRANSFER_ENCODING) return REQ_UNSUPPORTED_TRANSFER_ENCODING;
@@ -1050,6 +1232,7 @@ read_request(int fd, char *buf, size_t cap) {
 static void
 handle_connection(ConnCtx *cx) {
     char *buf = malloc(MAX_REQUEST + 1);
+    RequestLine request_line;
     char method[8];
     char path[1024];
     const char *body;
@@ -1057,7 +1240,7 @@ handle_connection(ConnCtx *cx) {
 
     if (!buf) { return; }
 
-    total = read_request(cx->fd, buf, MAX_REQUEST + 1);
+    total = read_request(cx->fd, buf, MAX_REQUEST + 1, &request_line);
     if (total == REQ_TOO_LARGE) { send_error(cx, 413, "Payload Too Large", "request body exceeds limit"); free(buf); return; }
     if (total == REQ_HEADER_TOO_LARGE) {
         send_error(cx, 431, "Request Header Fields Too Large", "request headers exceed limit");
@@ -1073,12 +1256,15 @@ handle_connection(ConnCtx *cx) {
     if (total == REQ_UNSUPPORTED_TRANSFER_ENCODING) { send_error(cx, 501, "Not Implemented", "unsupported Transfer-Encoding"); free(buf); return; }
     if (total == REQ_INCOMPLETE_HEADERS) { send_error(cx, 400, "Bad Request", "incomplete request headers"); free(buf); return; }
     if (total == REQ_INCOMPLETE_BODY) { send_error(cx, 400, "Bad Request", "incomplete request body"); free(buf); return; }
+    if (total == REQ_BAD_REQUEST_LINE) { send_error(cx, 400, "Bad Request", "malformed request line"); free(buf); return; }
+    if (total == REQ_BAD_HEADER_SYNTAX) { send_error(cx, 400, "Bad Request", "malformed header field"); free(buf); return; }
+    if (total == REQ_UNSUPPORTED_HTTP_VERSION) { send_error(cx, 505, "HTTP Version Not Supported", "unsupported HTTP version"); free(buf); return; }
+    if (total == REQ_URI_TOO_LONG) { send_error(cx, 414, "URI Too Long", "request target exceeds limit"); free(buf); return; }
+    if (total == REQ_METHOD_NOT_IMPLEMENTED) { send_error(cx, 501, "Not Implemented", "method not implemented"); free(buf); return; }
     if (total <= 0) { free(buf); return; }
 
-    if (sscanf(buf, "%7s %1023s", method, path) != 2) {
-        send_error(cx, 400, "Bad Request", "malformed request line");
-        free(buf); return;
-    }
+    snprintf(method, sizeof(method), "%s", request_line.method);
+    snprintf(path, sizeof(path), "%s", request_line.path);
 
     /* Strip query string from path for routing. */
     { char *q = strchr(path, '?'); if (q) *q = '\0'; }

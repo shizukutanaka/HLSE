@@ -120,6 +120,7 @@ read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
     int sv[2];
     size_t off = 0;
     int rc;
+    RequestLine request_line;
 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -999;
     while (off < wire_len) {
@@ -128,7 +129,7 @@ read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
         off += (size_t)n;
     }
     shutdown(sv[0], SHUT_WR);
-    rc = read_request(sv[1], buf, cap);
+    rc = read_request(sv[1], buf, cap, &request_line);
     close(sv[0]);
     close(sv[1]);
     return rc;
@@ -226,6 +227,192 @@ static void t_header_complete_get_eof_positive(void) {
     TEST("header EOF: complete GET header block remains valid");
     if (read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf)) == (int)(sizeof(wire) - 1)) PASS();
     else FAIL("a complete header block was rejected merely because EOF followed");
+}
+
+static void t_request_line_version_and_shape(void) {
+    static const char *good[] = {
+        "GET /api/v1/health HTTP/1.0\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health HTTP/1.2\r\nHost: x\r\n\r\n",
+        "GET  /api/v1/health  HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET\t/api/v1/health\tHTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET\v/api/v1/health\vHTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET\f/api/v1/health\fHTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET\r/api/v1/health\rHTTP/1.1\r\nHost: x\r\n\r\n",
+        "\r\nGET /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health HTTP/1.1 \r\nHost: x\r\n\r\n"
+    };
+    static const char *bad[] = {
+        "GET /api/v1/health\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health BOGUS\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health http/1.1\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health HTTP/1.10\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health HTTP/1.1 extra\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health junk HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET  HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET\n/api/v1/health\nHTTP/1.1\r\nHost: x\r\n\r\n",
+        "G\x01" "ET /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n"
+    };
+    static const char *unsupported[] = {
+        "GET /api/v1/health HTTP/0.9\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health HTTP/2.0\r\nHost: x\r\n\r\n",
+        "GET /api/v1/health HTTP/9.9\r\nHost: x\r\n\r\n"
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("request line: valid versions and RFC leniency accepted");
+    for (i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        char buf[512];
+        int rc = read_wire_request(good[i], strlen(good[i]), buf, sizeof(buf));
+        if (rc != (int)strlen(good[i])) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("a valid request line or permitted whitespace form was rejected");
+
+    TEST("request line: missing/garbage/extra version tokens rejected");
+    ok = 1;
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char buf[512];
+        int rc = read_wire_request(bad[i], strlen(bad[i]), buf, sizeof(buf));
+        if (rc != REQ_BAD_REQUEST_LINE) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("an invalid request line was silently interpreted");
+
+    TEST("request line: unsupported major versions distinguished");
+    ok = 1;
+    for (i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+        char buf[512];
+        int rc = read_wire_request(unsupported[i], strlen(unsupported[i]), buf, sizeof(buf));
+        if (rc != REQ_UNSUPPORTED_HTTP_VERSION) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("an unsupported major version reached HTTP/1.x routing");
+}
+
+static void t_request_line_length_bounds(void) {
+    char wire[1400];
+    char buf[1500];
+    int nw;
+    int rc;
+
+    TEST("request line: overlong target is explicit 414 family");
+    snprintf(wire, sizeof(wire), "GET /");
+    {
+        size_t used = strlen(wire);
+        memset(wire + used, 'a', 1100);
+        used += 1100;
+        snprintf(wire + used, sizeof(wire) - used, " HTTP/1.1\r\nHost: x\r\n\r\n");
+    }
+    rc = read_wire_request(wire, strlen(wire), buf, sizeof(buf));
+    if (rc == REQ_URI_TOO_LONG) PASS();
+    else FAIL("an overlong target was truncated and routed");
+
+    TEST("request line: overlong method is explicit 501 family");
+    nw = snprintf(wire, sizeof(wire), "ABCDEFGH /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n");
+    rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+    if (rc == REQ_METHOD_NOT_IMPLEMENTED) PASS();
+    else FAIL("an overlong method was truncated and routed");
+}
+
+static void t_header_field_syntax_validation(void) {
+    static const char *bad_lines[] = {
+        "X-Foo : bar\r\n",
+        "X-Foo\t: bar\r\n",
+        "Garbage\r\n",
+        ": value\r\n",
+        "X@Foo: bar\r\n",
+        "X-Foo: a\nb\r\n",
+        "X-Foo: a\vb\r\n",
+        "X-Foo: a\x7f" "b\r\n",
+        "X-Foo: a\rb\r\n",
+        " X-Foo: bar\r\n",
+        "X-Foo: a\r\n\tb\r\n"
+    };
+    static const char *good_lines[] = {
+        "X-Foo: \t bar \t\r\n",
+        "X-Empty:\r\n",
+        "X-High: \x80\xff\r\n"
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("header grammar: malformed field lines rejected");
+    for (i = 0; i < sizeof(bad_lines) / sizeof(bad_lines[0]); i++) {
+        char wire[512];
+        char buf[512];
+        int nw = snprintf(wire, sizeof(wire),
+            "GET /api/v1/health HTTP/1.1\r\n"
+            "Host: x\r\n%s"
+            "\r\n", bad_lines[i]);
+        int rc;
+        if (nw < 0 || (size_t)nw >= sizeof(wire)) { ok = 0; break; }
+        rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+        if (rc != REQ_BAD_HEADER_SYNTAX) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("a malformed field line was ignored or dispatched");
+
+    TEST("header grammar: valid empty/OWS/obs-text values accepted");
+    ok = 1;
+    for (i = 0; i < sizeof(good_lines) / sizeof(good_lines[0]); i++) {
+        char wire[512];
+        char buf[512];
+        int nw = snprintf(wire, sizeof(wire),
+            "GET /api/v1/health HTTP/1.1\r\n"
+            "Host: x\r\n%s"
+            "\r\n", good_lines[i]);
+        int rc;
+        if (nw < 0 || (size_t)nw >= sizeof(wire)) { ok = 0; break; }
+        rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+        if (rc != nw) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("a syntactically valid field line was rejected");
+}
+
+static void t_header_syntax_precedes_framing(void) {
+    static const char body[] = "{\"url\":\"https://github.com\"}";
+    char cl_wire[512];
+    char te_wire[512];
+    char fold_wire[512];
+    char lf_wire[512];
+    char buf[512];
+    int cl_n;
+    int te_n;
+    int fold_n;
+    int lf_n;
+
+    cl_n = snprintf(cl_wire, sizeof(cl_wire),
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Content-Length : %zu\r\n"
+        "\r\n%s", strlen(body), body);
+    te_n = snprintf(te_wire, sizeof(te_wire),
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding : chunked\r\n"
+        "\r\n1c\r\n%s\r\n0\r\n\r\n", body);
+    fold_n = snprintf(fold_wire, sizeof(fold_wire),
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\t;ext=x\r\n"
+        "\r\n1c\r\n%s\r\n0\r\n\r\n", body);
+    lf_n = snprintf(lf_wire, sizeof(lf_wire),
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "X-Foo: a\nContent-Length: %zu\r\n"
+        "\r\n%s", strlen(body), body);
+
+    TEST("header grammar: framing fields cannot hide in malformed lines");
+    if (cl_n > 0 && te_n > 0 && fold_n > 0 && lf_n > 0 &&
+        read_wire_request(cl_wire, (size_t)cl_n, buf, sizeof(buf)) == REQ_BAD_HEADER_SYNTAX &&
+        read_wire_request(te_wire, (size_t)te_n, buf, sizeof(buf)) == REQ_BAD_HEADER_SYNTAX &&
+        read_wire_request(fold_wire, (size_t)fold_n, buf, sizeof(buf)) == REQ_BAD_HEADER_SYNTAX &&
+        read_wire_request(lf_wire, (size_t)lf_n, buf, sizeof(buf)) == REQ_BAD_HEADER_SYNTAX) PASS();
+    else FAIL("a malformed framing header was silently interpreted as no body or plain chunked");
 }
 
 static void t_cl_exact_positive(void) {
@@ -526,6 +713,37 @@ static void t_te_bad_chunk_framing_rejected(void) {
     else FAIL("malformed chunk bytes were silently reinterpreted");
 }
 
+static void t_te_malformed_trailer_rejected(void) {
+    static const char *trailer_lines[] = {
+        "Garbage\r\n",
+        "X-Trailer : discarded\r\n",
+        " X-Trailer: discarded\r\n",
+        "X-Trailer: a\vb\r\n"
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("transfer-encoding: malformed trailer field rejected");
+    for (i = 0; i < sizeof(trailer_lines) / sizeof(trailer_lines[0]); i++) {
+        char wire[512];
+        char buf[512];
+        int nw = snprintf(wire, sizeof(wire),
+            "POST /api/v1/scan/url HTTP/1.1\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "2\r\n{}\r\n"
+            "0\r\n"
+            "%s"
+            "\r\n", trailer_lines[i]);
+        int rc;
+        if (nw < 0 || (size_t)nw >= sizeof(wire)) { ok = 0; break; }
+        rc = read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+        if (rc != REQ_BAD_HEADER_SYNTAX) { ok = 0; break; }
+    }
+    if (ok) PASS();
+    else FAIL("a malformed trailer field was silently discarded");
+}
+
 static void t_te_incomplete_chunk_rejected(void) {
     static const char wire_short_data[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
@@ -625,6 +843,10 @@ int main(void) {
     t_header_eof_incomplete_rejected();
     t_header_empty_eof_is_not_request();
     t_header_complete_get_eof_positive();
+    t_request_line_version_and_shape();
+    t_request_line_length_bounds();
+    t_header_field_syntax_validation();
+    t_header_syntax_precedes_framing();
     t_cl_exact_positive();
     t_cl_ows_positive();
     t_cl_boundary_is_exact();
@@ -640,6 +862,7 @@ int main(void) {
     t_te_unsupported_codings_rejected();
     t_te_invalid_codings_rejected();
     t_te_bad_chunk_framing_rejected();
+    t_te_malformed_trailer_rejected();
     t_te_incomplete_chunk_rejected();
     t_te_chunk_cap();
     t_rate_fresh_ip_allowed();
