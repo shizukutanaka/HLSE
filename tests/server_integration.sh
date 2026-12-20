@@ -96,12 +96,30 @@ raw_post() {
   python3 - "$PORT" "$1" "${2:-}" <<'RAW_POST_PY'
 import socket
 import sys
+import time
 
 port = int(sys.argv[1])
 mode = sys.argv[2]
 arg = sys.argv[3]
 body = b'{"url":"https://github.com"}'
 length = str(len(body)).encode('ascii')
+chunked = hex(len(body))[2:].encode('ascii') + b'\r\n' + body + b'\r\n0\r\n\r\n'
+split_chunked = (b'5\r\n' + body[:5] + b'\r\n' +
+                 hex(len(body) - 5)[2:].encode('ascii') + b';ignored=yes\r\n' +
+                 body[5:] + b'\r\n0\r\nX-Trailer: discarded\r\n\r\n')
+def exact_json_body(size):
+    prefix = b'{"url":"https://github.com","pad":"'
+    suffix = b'"}'
+    return prefix + b'a' * (size - len(prefix) - len(suffix)) + suffix
+
+def encode_chunks(data):
+    out = b''
+    for pos in range(0, len(data), 4096):
+        part = data[pos:pos + 4096]
+        out += hex(len(part))[2:].encode('ascii') + b'\r\n' + part + b'\r\n'
+    return out + b'0\r\n\r\n'
+
+payload = body
 lines = []
 if mode == 'exact':
     lines = [b'Content-Length: ' + length + b'\r\n']
@@ -119,15 +137,69 @@ elif mode == 'xcl':
     lines = [b'X-Content-Length: 1\r\n']
 elif mode == 'none':
     lines = []
+elif mode == 'te-chunked':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = chunked
+elif mode == 'te-split-trailer':
+    lines = [b'tRaNsFeR-eNcOdInG:  cHuNkEd \t\r\n']
+    payload = split_chunked
+elif mode == 'te-cl-precedence':
+    lines = [b'Transfer-Encoding: chunked\r\n', b'Content-Length: 65537\r\n']
+    payload = chunked
+elif mode == 'te-cl-raw-exact':
+    raw_json = body + b'\r\n'
+    lines = [b'Transfer-Encoding: chunked\r\n',
+             b'Content-Length: ' + str(len(raw_json)).encode('ascii') + b'\r\n']
+    payload = raw_json
+elif mode == 'te-multifield-unsupported':
+    lines = [b'Transfer-Encoding: gzip\r\n', b'Transfer-Encoding: chunked\r\n']
+    payload = chunked
+elif mode == 'te-unsupported':
+    lines = [b'Transfer-Encoding: gzip, chunked\r\n']
+    payload = chunked
+elif mode == 'te-nonfinal':
+    lines = [b'Transfer-Encoding: chunked, gzip\r\n']
+    payload = chunked
+elif mode == 'te-unframed-coding':
+    lines = [b'Transfer-Encoding: gzip\r\n']
+    payload = chunked
+elif mode == 'te-bad-chunk':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = b'ZZ\r\n' + body + b'\r\n0\r\n\r\n'
+elif mode == 'te-incomplete':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = hex(len(body))[2:].encode('ascii') + b'\r\n' + body[:5]
+elif mode == 'te-live-chunked':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = chunked
+elif mode == 'te-cap-boundary':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = encode_chunks(exact_json_body(65536))
+elif mode == 'te-cap-over':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = encode_chunks(exact_json_body(65537))
 else:
     raise SystemExit('unknown raw_post mode')
 
 wire = (b'POST /api/v1/scan/url HTTP/1.1\r\n'
         b'Host: 127.0.0.1\r\n' + b''.join(lines) +
-        b'Connection: close\r\n\r\n' + body)
+        b'Connection: close\r\n\r\n' + payload)
 s = socket.create_connection(('127.0.0.1', port), timeout=3)
-s.sendall(wire)
-s.shutdown(socket.SHUT_WR)
+if mode == 'te-live-chunked':
+    header_end = wire.index(b'\r\n\r\n') + 4
+    first_chunk = hex(len(body))[2:].encode('ascii') + b'\r\n' + body[:5]
+    rest = body[5:] + b'\r\n0\r\n\r\n'
+    # Deliberately keep the write side open: a correct chunked reader must
+    # complete at the terminal chunk, not wait for connection EOF.
+    try:
+        for part in (wire[:header_end], first_chunk, rest):
+            s.sendall(part)
+            time.sleep(0.05)
+    except BrokenPipeError:
+        pass
+else:
+    s.sendall(wire)
+    s.shutdown(socket.SHUT_WR)
 s.settimeout(3)
 out = b''
 try:
@@ -190,6 +262,32 @@ check "x-content-length is not framing" \
   "$(raw_post xcl)" '400 {"error":"missing or invalid '"'"'url'"'"' field"}'
 check "absent content-length means no body" \
   "$(raw_post none)" '400 {"error":"missing or invalid '"'"'url'"'"' field"}'
+check "transfer-encoding chunked decodes to JSON" \
+  "$(raw_post te-chunked)" '200 {"kind":"url"'
+check "transfer-encoding split chunks/trailer decode" \
+  "$(raw_post te-split-trailer)" '200 {"kind":"url"'
+check "transfer-encoding overrides content-length" \
+  "$(raw_post te-cl-precedence)" '200 {"kind":"url"'
+check "raw bytes do not satisfy chunked transfer-encoding" \
+  "$(raw_post te-cl-raw-exact)" '400 {"error":"invalid Transfer-Encoding"}'
+check "repeated transfer-encoding fields combine in order" \
+  "$(raw_post te-multifield-unsupported)" '501 {"error":"unsupported Transfer-Encoding"}'
+check "transfer-encoding completes before connection EOF" \
+  "$(raw_post te-live-chunked)" '200 {"kind":"url"'
+check "unsupported transfer-encoding rejected" \
+  "$(raw_post te-unsupported)" '501 {"error":"unsupported Transfer-Encoding"}'
+check "non-final chunked transfer coding rejected" \
+  "$(raw_post te-nonfinal)" '400 {"error":"invalid Transfer-Encoding"}'
+check "unchunked transfer coding has no request framing" \
+  "$(raw_post te-unframed-coding)" '400 {"error":"invalid Transfer-Encoding"}'
+check "malformed chunk framing rejected" \
+  "$(raw_post te-bad-chunk)" '400 {"error":"invalid Transfer-Encoding"}'
+check "incomplete chunked body rejected" \
+  "$(raw_post te-incomplete)" '400 {"error":"incomplete request body"}'
+check "chunked body at exact cap accepted" \
+  "$(raw_post te-cap-boundary)" '200 {"kind":"url"'
+check "chunked body one byte over cap rejected" \
+  "$(raw_post te-cap-over)" '413 {"error":"request body exceeds limit"}'
 
 sigterm_flag="$(mktemp)"
 ( sleep 5; if kill -0 "$SRV" 2>/dev/null; then echo timeout >"$sigterm_flag"; kill -KILL "$SRV" 2>/dev/null; fi ) &

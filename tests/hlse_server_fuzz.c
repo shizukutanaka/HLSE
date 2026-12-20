@@ -3,9 +3,9 @@
  *
  * Fuzz harness for hlse-server's untrusted-input surface: the JSON request
  * parser (json_get_string), JSON output escaper (json_escape_append), and
- * HTTP Content-Length framing parser. These are the parsers in HLSE that
- * consume bytes from a network peer, so they get the same fuzzing rigor as
- * the URL/text/secrets/supply/file modules.
+ * HTTP Content-Length / Transfer-Encoding framing parsers. These are the
+ * parsers in HLSE that consume bytes from a network peer, so they get the
+ * same fuzzing rigor as the URL/text/secrets/supply/file modules.
  *
  * Uses the same portable smoke-fuzzer approach as hlse_secrets_fuzz.c:
  * deterministic PRNG, signal-handler crash detection, invariant checks
@@ -16,6 +16,8 @@
  *   json_escape_append(dst, cap, len, src)
  *   parse_content_length_value(value, len, out)
  *   scan_content_length(header, header_end, out)
+ *   parse_chunk_size_line(line, len, out)
+ *   scan_transfer_encoding(header, header_end)
  *
  * Build (plain):
  *   gcc -O0 -g -Wall -Wextra -D_POSIX_C_SOURCE=200809L -DHLSE_CORE_AS_LIB \
@@ -111,7 +113,7 @@ int main(int argc, char **argv) {
     unsigned long seed = (argc > 2) ? (unsigned long)atol(argv[2]) : 0xFEEDFACEUL;
     if (seed == 0) seed = (unsigned long)time(NULL);
 
-    printf("HLSE Server Fuzz Harness (JSON + Content-Length parsers)\n");
+    printf("HLSE Server Fuzz Harness (JSON + HTTP framing parsers)\n");
     printf("  iterations: %ld\n  seed:       0x%lx\n\n", iterations, seed);
 
     struct sigaction sa;
@@ -209,6 +211,39 @@ int main(int argc, char **argv) {
                     (src == 0 && scan_value > (size_t)MAX_BODY)) {
                     invariant_fail++;
                     printf("  INVARIANT FAIL (content-length header scanner) gen=%s\n", gen_names[g]);
+                }
+            }
+            {
+                size_t chunk_value = 0;
+                int qrc = parse_chunk_size_line(buf, len, &chunk_value);
+                if ((qrc != -1 && qrc != 0 && qrc != 1) ||
+                    (qrc == 0 && chunk_value > (size_t)MAX_BODY)) {
+                    invariant_fail++;
+                    printf("  INVARIANT FAIL (chunk-size parser) gen=%s\n", gen_names[g]);
+                }
+            }
+            {
+                char hdr[2048];
+                static const char prefix[] =
+                    "POST /api/v1/scan/url HTTP/1.1\r\nTransfer-Encoding: ";
+                static const char suffix[] = "\r\n\r\n";
+                size_t pos = sizeof(prefix) - 1;
+                size_t copy = len;
+                int trc;
+                if (copy > sizeof(hdr) - pos - (sizeof(suffix) - 1) - 1)
+                    copy = sizeof(hdr) - pos - (sizeof(suffix) - 1) - 1;
+                memcpy(hdr, prefix, pos);
+                memcpy(hdr + pos, buf, copy);
+                pos += copy;
+                memcpy(hdr + pos, suffix, sizeof(suffix) - 1);
+                pos += sizeof(suffix) - 1;
+                hdr[pos] = '\0';
+                trc = scan_transfer_encoding(hdr, pos);
+                if (trc != 0 && trc != 1 &&
+                    trc != REQ_BAD_TRANSFER_ENCODING &&
+                    trc != REQ_UNSUPPORTED_TRANSFER_ENCODING) {
+                    invariant_fail++;
+                    printf("  INVARIANT FAIL (transfer-encoding scanner) gen=%s\n", gen_names[g]);
                 }
             }
         } else {

@@ -533,8 +533,346 @@ enum {
     REQ_IO_ERROR = -1,
     REQ_TOO_LARGE = -2,
     REQ_BAD_CONTENT_LENGTH = -3,
-    REQ_INCOMPLETE_BODY = -4
+    REQ_INCOMPLETE_BODY = -4,
+    REQ_BAD_TRANSFER_ENCODING = -5,
+    REQ_UNSUPPORTED_TRANSFER_ENCODING = -6
 };
+
+/* RFC 9110 token characters, restricted to ASCII so the result is independent
+ * of the process locale. Transfer-coding names use this alphabet. */
+static int
+is_token_char(unsigned char c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9')) return 1;
+    return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
+           c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+           c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+}
+
+/* Parse one comma-separated transfer-coding entry. The entry has already had
+ * outer optional whitespace trimmed. Parameters are not interpreted: they make
+ * the chunked coding invalid, and any non-chunked coding is unsupported either
+ * way. Returns 0 for a structurally recognizable coding and -1 for malformed
+ * list syntax. */
+static int
+parse_transfer_coding_entry(const char *entry, size_t len,
+                            int *is_chunked, int *has_params) {
+    size_t pos = 0;
+
+    *is_chunked = 0;
+    *has_params = 0;
+    while (pos < len && is_token_char((unsigned char)entry[pos])) pos++;
+    if (pos == 0) return -1;
+    if (pos == 7 && strncasecmp(entry, "chunked", 7) == 0) *is_chunked = 1;
+    if (pos == len) return 0;
+
+    while (pos < len && (entry[pos] == ' ' || entry[pos] == '\t')) pos++;
+    if (pos < len && entry[pos] == ';') {
+        *has_params = 1;
+        return 0;
+    }
+    return -1;
+}
+
+/* Find Transfer-Encoding field lines in a complete header block and combine
+ * them as the ordered list HTTP defines for a comma-valued field. Only a
+ * single chunked coding is implemented. Returns 1 for that supported form, 0
+ * when no Transfer-Encoding is present, REQ_BAD_TRANSFER_ENCODING for malformed
+ * or impossible chunked framing, and REQ_UNSUPPORTED_TRANSFER_ENCODING for a
+ * syntactically present coding this server does not implement. */
+static int
+scan_transfer_encoding(const char *buf, size_t header_end) {
+    size_t pos = 0;
+    size_t headers_end;
+    int seen = 0;
+    int entries = 0;
+    int chunked_entries = 0;
+    int other_entries = 0;
+    int final_entry_chunked = 0;
+
+    if (header_end < 4) return REQ_BAD_TRANSFER_ENCODING;
+    headers_end = header_end - 4;
+
+    while (pos < headers_end) {
+        size_t eol = pos;
+        size_t line_len;
+        while (eol + 1 < header_end && !(buf[eol] == '\r' && buf[eol + 1] == '\n')) eol++;
+        if (eol + 1 >= header_end) break;
+        line_len = eol - pos;
+
+        if (line_len > 17 && strncasecmp(buf + pos, "Transfer-Encoding", 17) == 0 &&
+            buf[pos + 17] == ':') {
+            const char *value = buf + pos + 18;
+            size_t len = line_len - 18;
+            size_t first = 0;
+            size_t end = len;
+            size_t cursor;
+
+            seen = 1;
+            while (first < end && (value[first] == ' ' || value[first] == '\t')) first++;
+            while (end > first && (value[end - 1] == ' ' || value[end - 1] == '\t')) end--;
+            if (first == end) return REQ_BAD_TRANSFER_ENCODING;
+
+            cursor = first;
+            while (cursor < end) {
+                size_t comma = cursor;
+                size_t seg_first;
+                size_t seg_end;
+                int is_chunked = 0;
+                int has_params = 0;
+
+                while (comma < end && value[comma] != ',') comma++;
+                seg_first = cursor;
+                seg_end = comma;
+                while (seg_first < seg_end && (value[seg_first] == ' ' || value[seg_first] == '\t')) seg_first++;
+                while (seg_end > seg_first && (value[seg_end - 1] == ' ' || value[seg_end - 1] == '\t')) seg_end--;
+                if (seg_first == seg_end) return REQ_BAD_TRANSFER_ENCODING;
+                if (parse_transfer_coding_entry(value + seg_first, seg_end - seg_first,
+                                                &is_chunked, &has_params) != 0)
+                    return REQ_BAD_TRANSFER_ENCODING;
+                entries++;
+                final_entry_chunked = is_chunked;
+                if (is_chunked) {
+                    if (has_params) return REQ_BAD_TRANSFER_ENCODING;
+                    chunked_entries++;
+                } else {
+                    other_entries++;
+                }
+                if (comma == end) break;
+                cursor = comma + 1;
+                if (cursor == end) return REQ_BAD_TRANSFER_ENCODING;
+            }
+        }
+        pos = eol + 2;
+    }
+
+    if (!seen) return 0;
+    if (chunked_entries > 1) return REQ_BAD_TRANSFER_ENCODING;
+    if (chunked_entries == 1 && !final_entry_chunked) return REQ_BAD_TRANSFER_ENCODING;
+    /* In a request, a transfer coding sequence that does not end in chunked
+     * has no reliable message length at all, so RFC 9112 requires 400 rather
+     * than interpreting it as close-delimited. Unsupported inner codings are
+     * a 501 only when the outer chunked framing itself is well-defined. */
+    if (chunked_entries == 0) return REQ_BAD_TRANSFER_ENCODING;
+    if (entries == 1 && chunked_entries == 1) return 1;
+    if (entries > 1 && other_entries > 0) return REQ_UNSUPPORTED_TRANSFER_ENCODING;
+    return REQ_BAD_TRANSFER_ENCODING;
+}
+
+/* Incremental input for the chunked decoder. Bytes that were coalesced with
+ * the header read are consumed first; after that, network reads use a small
+ * bounded staging buffer. The decoder never needs to retain encoded bytes it
+ * has already consumed. */
+#define CHUNK_IO_BUFSZ   1024
+#define CHUNK_LINE_MAX   1024
+
+typedef struct {
+    int fd;
+    char *wire;
+    size_t wire_pos;
+    size_t wire_end;
+    unsigned char read_buf[CHUNK_IO_BUFSZ];
+    size_t read_pos;
+    size_t read_end;
+    int eof;
+} ChunkInput;
+
+/* Return the next encoded byte: 1 on success, 0 at EOF, -1 on I/O error. */
+static int
+chunk_input_get(ChunkInput *in, unsigned char *out) {
+    if (in->wire_pos < in->wire_end) {
+        *out = (unsigned char)in->wire[in->wire_pos++];
+        return 1;
+    }
+    if (in->read_pos < in->read_end) {
+        *out = in->read_buf[in->read_pos++];
+        return 1;
+    }
+    if (in->eof) return 0;
+
+    for (;;) {
+        ssize_t n = read(in->fd, in->read_buf, sizeof(in->read_buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            in->eof = 1;
+            return 0;
+        }
+        in->read_pos = 0;
+        in->read_end = (size_t)n;
+        break;
+    }
+    *out = in->read_buf[in->read_pos++];
+    return 1;
+}
+
+enum {
+    CHUNK_LINE_IO = -2,
+    CHUNK_LINE_BAD = -1,
+    CHUNK_LINE_EOF = 0,
+    CHUNK_LINE_OK = 1
+};
+
+/* Read one CRLF-terminated line from the chunked stream. Bare LF is not a
+ * line ending. The fixed cap is an implementation limit on chunk extensions
+ * and trailer lines; exceeding it is a client-framing error rather than a
+ * reason to allocate memory. */
+static int
+read_chunk_line(ChunkInput *in, char *line, size_t cap, size_t *out_len) {
+    size_t used = 0;
+
+    for (;;) {
+        unsigned char c;
+        int rc = chunk_input_get(in, &c);
+        if (rc < 0) return CHUNK_LINE_IO;
+        if (rc == 0) return CHUNK_LINE_EOF;
+        if (c == '\n') return CHUNK_LINE_BAD;
+        if (c == '\r') {
+            rc = chunk_input_get(in, &c);
+            if (rc < 0) return CHUNK_LINE_IO;
+            if (rc == 0) return CHUNK_LINE_EOF;
+            if (c != '\n') return CHUNK_LINE_BAD;
+            line[used] = '\0';
+            *out_len = used;
+            return CHUNK_LINE_OK;
+        }
+        if (used + 1 >= cap) return CHUNK_LINE_BAD;
+        line[used++] = (char)c;
+    }
+}
+
+static int
+hex_digit_value(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a') + 10;
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A') + 10;
+    return -1;
+}
+
+/* Parse a chunk-size line. Chunk extensions are ignored as HTTP requires, but
+ * the size itself must be hexadecimal and representable within the server's
+ * body cap. Returns 0 on success, 1 when the size is over MAX_BODY, and -1
+ * for malformed syntax. */
+static int
+parse_chunk_size_line(const char *line, size_t len, size_t *out) {
+    size_t pos = 0;
+    size_t n = 0;
+    int digits = 0;
+    int too_large = 0;
+    int saw_bws = 0;
+
+    while (pos < len) {
+        int digit = hex_digit_value((unsigned char)line[pos]);
+        if (digit < 0) break;
+        digits = 1;
+        if (!too_large) {
+            if (n > ((size_t)MAX_BODY - (size_t)digit) / 16) {
+                too_large = 1;
+            } else {
+                n = n * 16 + (size_t)digit;
+            }
+        }
+        pos++;
+    }
+    if (!digits) return -1;
+
+    while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) {
+        saw_bws = 1;
+        pos++;
+    }
+    if (pos == len) {
+        if (saw_bws) return -1;
+        if (too_large) return 1;
+        *out = n;
+        return 0;
+    }
+    if (line[pos] != ';') return -1;
+    if (too_large) return 1;
+    *out = n;
+    return 0;
+}
+
+/* Decode a chunked request body in place at buf + header_end. The encoded
+ * stream is always ahead of the decoded output because every chunk carries at
+ * least its size and CRLF framing, so this compaction cannot overwrite bytes
+ * that have not been consumed. Trailers are consumed and discarded: this
+ * server handles exactly one request per connection and does not expose them
+ * to the API. Returns the logical request length (header bytes plus decoded
+ * body bytes) or a REQ_* negative status. */
+static int
+decode_chunked_body(int fd, char *buf, size_t cap,
+                    size_t header_end, size_t wire_end) {
+    ChunkInput in;
+    size_t outpos = header_end;
+    size_t decoded = 0;
+
+    in.fd = fd;
+    in.wire = buf;
+    in.wire_pos = header_end;
+    in.wire_end = wire_end;
+    in.read_pos = 0;
+    in.read_end = 0;
+    in.eof = 0;
+
+    for (;;) {
+        char line[CHUNK_LINE_MAX];
+        size_t line_len = 0;
+        size_t chunk_size = 0;
+        size_t i;
+        int rc;
+        int size_rc;
+
+        rc = read_chunk_line(&in, line, sizeof(line), &line_len);
+        if (rc == CHUNK_LINE_IO) return REQ_IO_ERROR;
+        if (rc == CHUNK_LINE_EOF) return REQ_INCOMPLETE_BODY;
+        if (rc != CHUNK_LINE_OK) return REQ_BAD_TRANSFER_ENCODING;
+
+        size_rc = parse_chunk_size_line(line, line_len, &chunk_size);
+        if (size_rc < 0) return REQ_BAD_TRANSFER_ENCODING;
+        if (size_rc > 0) return REQ_TOO_LARGE;
+
+        if (chunk_size == 0) {
+            size_t trailer_total = 0;
+            for (;;) {
+                rc = read_chunk_line(&in, line, sizeof(line), &line_len);
+                if (rc == CHUNK_LINE_IO) return REQ_IO_ERROR;
+                if (rc == CHUNK_LINE_EOF) return REQ_INCOMPLETE_BODY;
+                if (rc != CHUNK_LINE_OK) return REQ_BAD_TRANSFER_ENCODING;
+                if (line_len == 0) {
+                    buf[outpos] = '\0';
+                    return (int)outpos;
+                }
+                trailer_total += line_len + 2;
+                if (trailer_total > (size_t)MAX_HEADER) return REQ_BAD_TRANSFER_ENCODING;
+            }
+        }
+
+        if (chunk_size > (size_t)MAX_BODY - decoded) return REQ_TOO_LARGE;
+        if (chunk_size > (cap - 1) - outpos) return REQ_TOO_LARGE;
+        for (i = 0; i < chunk_size; i++) {
+            unsigned char c;
+            rc = chunk_input_get(&in, &c);
+            if (rc < 0) return REQ_IO_ERROR;
+            if (rc == 0) return REQ_INCOMPLETE_BODY;
+            buf[outpos++] = (char)c;
+            decoded++;
+        }
+
+        {
+            unsigned char c;
+            rc = chunk_input_get(&in, &c);
+            if (rc < 0) return REQ_IO_ERROR;
+            if (rc == 0) return REQ_INCOMPLETE_BODY;
+            if (c != '\r') return REQ_BAD_TRANSFER_ENCODING;
+            rc = chunk_input_get(&in, &c);
+            if (rc < 0) return REQ_IO_ERROR;
+            if (rc == 0) return REQ_INCOMPLETE_BODY;
+            if (c != '\n') return REQ_BAD_TRANSFER_ENCODING;
+        }
+    }
+}
 
 /* Parse one Content-Length field value after trimming the optional whitespace
  * HTTP permits around field values. The value itself must be 1*DIGIT: unlike
@@ -610,10 +948,12 @@ scan_content_length(const char *buf, size_t header_end, size_t *out) {
 
 /* Read one request (headers + the exact optional body) into buf. Returns
  * total bytes in the message, or negative on error/oversize/invalid framing.
- * Once headers are complete, reads are limited to the declared body length;
- * bytes already coalesced past that boundary are cut off before dispatch so
- * the parsed body can never be longer than Content-Length. With no
- * Content-Length the request has no body, as HTTP framing specifies. */
+ * Transfer-Encoding is resolved first because it overrides Content-Length:
+ * a single final chunked coding is decoded, other codings are explicit
+ * errors. Without Transfer-Encoding, reads are limited to the declared body
+ * length; bytes already coalesced past that boundary are cut off before
+ * dispatch so the parsed body can never be longer than Content-Length. With
+ * neither framing field the request has no body, as HTTP framing specifies. */
 static int
 read_request(int fd, char *buf, size_t cap) {
     size_t total = 0;
@@ -646,12 +986,24 @@ read_request(int fd, char *buf, size_t cap) {
         if (!have_headers) {
             char *sep = strstr(buf, "\r\n\r\n");
             if (sep) {
-                int cl_status;
+                int te_status;
                 have_headers = 1;
                 header_end = (size_t)(sep - buf) + 4;
-                cl_status = scan_content_length(buf, header_end, &content_length);
-                if (cl_status < 0) return REQ_BAD_CONTENT_LENGTH;
-                if (cl_status > 0) return REQ_TOO_LARGE;
+                te_status = scan_transfer_encoding(buf, header_end);
+                if (te_status == REQ_BAD_TRANSFER_ENCODING) return REQ_BAD_TRANSFER_ENCODING;
+                if (te_status == REQ_UNSUPPORTED_TRANSFER_ENCODING) return REQ_UNSUPPORTED_TRANSFER_ENCODING;
+                if (te_status == 1) {
+                    /* RFC 9112 makes Transfer-Encoding override Content-Length.
+                     * Processing both according to TE alone is permitted here
+                     * because this server handles one request per connection and
+                     * then closes it, so no later request can inherit a framing
+                     * disagreement. */
+                    return decode_chunked_body(fd, buf, cap, header_end, total);
+                } else {
+                    int cl_status = scan_content_length(buf, header_end, &content_length);
+                    if (cl_status < 0) return REQ_BAD_CONTENT_LENGTH;
+                    if (cl_status > 0) return REQ_TOO_LARGE;
+                }
             }
         }
         if (have_headers) {
@@ -684,6 +1036,8 @@ handle_connection(ConnCtx *cx) {
     total = read_request(cx->fd, buf, MAX_REQUEST + 1);
     if (total == REQ_TOO_LARGE) { send_error(cx, 413, "Payload Too Large", "request body exceeds limit"); free(buf); return; }
     if (total == REQ_BAD_CONTENT_LENGTH) { send_error(cx, 400, "Bad Request", "invalid Content-Length"); free(buf); return; }
+    if (total == REQ_BAD_TRANSFER_ENCODING) { send_error(cx, 400, "Bad Request", "invalid Transfer-Encoding"); free(buf); return; }
+    if (total == REQ_UNSUPPORTED_TRANSFER_ENCODING) { send_error(cx, 501, "Not Implemented", "unsupported Transfer-Encoding"); free(buf); return; }
     if (total == REQ_INCOMPLETE_BODY) { send_error(cx, 400, "Bad Request", "incomplete request body"); free(buf); return; }
     if (total <= 0) { free(buf); return; }
 
