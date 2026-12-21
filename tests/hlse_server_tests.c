@@ -12,6 +12,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdarg.h>
 
 #include "../hlse_server.c"
 
@@ -980,6 +981,461 @@ static void t_http10_transfer_encoding_is_faulty(void) {
     else FAIL("HTTP/1.0 transfer-encoding was interpreted as valid framing");
 }
 
+
+/* Structural matrix coverage for request framing. The expected result is
+ * derived from the already-fixed individual contracts rather than from the
+ * implementation's if/else order: a complete head must first fit the header
+ * cap and field grammar, Host semantics are validated before framing,
+ * HTTP/1.0 rejects any Transfer-Encoding, otherwise TE precedes CL, and only
+ * in TE's absence does CL determine the body extent. Each generated wire is
+ * still executed through the real socketpair reader; the matrix only decides
+ * which inputs exist and which fixed outcome they must produce. */
+typedef enum {
+    MV_10 = 0,
+    MV_11 = 1,
+    MV_12 = 2
+} MatrixVersion;
+
+typedef enum {
+    MH_VALID = 0,
+    MH_ABSENT = 1,
+    MH_DUPLICATE = 2,
+    MH_INVALID = 3
+} MatrixHost;
+
+typedef enum {
+    MTE_NONE = 0,
+    MTE_CHUNKED = 1,
+    MTE_UNSUPPORTED = 2,
+    MTE_NONFINAL = 3,
+    MTE_GZIP_ONLY = 4,
+    MTE_EMPTY = 5,
+    MTE_PARAMS = 6,
+    MTE_DUPLICATE = 7,
+    MTE_FIELDS_UNSUPPORTED = 8,
+    MTE_FIELDS_NONFINAL = 9,
+    MTE_EMPTY_ELEMENT = 10,
+    MTE_TRAILING_COMMA = 11
+} MatrixTE;
+
+typedef enum {
+    MCL_NONE = 0,
+    MCL_VALID = 1,
+    MCL_DUPLICATE = 2,
+    MCL_INVALID = 3,
+    MCL_OVER = 4,
+    MCL_ZERO = 5,
+    MCL_LEADING_ZEROS = 6,
+    MCL_DUP_CONFLICT = 7
+} MatrixCL;
+
+typedef enum {
+    MHS_CLEAN = 0,
+    MHS_MALFORMED = 1,
+    MHS_OVERCAP = 2,
+    MHS_EXACT_CAP = 3
+} MatrixHeadShape;
+
+typedef enum {
+    MCW_VALID = 0,
+    MCW_MALFORMED = 1,
+    MCW_INCOMPLETE = 2
+} MatrixChunkWire;
+
+typedef struct {
+    MatrixVersion version;
+    MatrixHost host;
+    MatrixTE te;
+    MatrixCL cl;
+    MatrixHeadShape shape;
+    MatrixChunkWire chunk_wire;
+    int expected;
+    int got;
+} MatrixMismatch;
+
+static const char matrix_body[] = "{\"url\":\"https://github.com\"}";
+static const char *const matrix_version_names[] = { "HTTP/1.0", "HTTP/1.1", "HTTP/1.2" };
+static const char *const matrix_host_names[] = { "valid", "absent", "duplicate", "invalid" };
+static const char *const matrix_te_names[] = {
+    "none", "chunked", "gzip,chunked", "chunked,gzip",
+    "gzip-only", "empty", "chunked-params", "duplicate-chunked",
+    "fields-gzip-then-chunked", "fields-chunked-then-gzip",
+    "empty-element", "trailing-comma"
+};
+static const char *const matrix_cl_names[] = {
+    "none", "valid", "duplicate", "invalid", "over-cap",
+    "zero", "leading-zeros", "conflicting-duplicate"
+};
+static const char *const matrix_shape_names[] = {
+    "clean", "malformed-field", "over-cap", "exact-cap"
+};
+static const char *const matrix_chunk_names[] = { "valid", "malformed", "incomplete" };
+
+static int
+matrix_append_mem(char *wire, size_t cap, size_t *len, const char *text, size_t text_len) {
+    if (*len >= cap || text_len > cap - 1 - *len) return 0;
+    memcpy(wire + *len, text, text_len);
+    *len += text_len;
+    wire[*len] = '\0';
+    return 1;
+}
+
+static int
+matrix_append(char *wire, size_t cap, size_t *len, const char *text) {
+    return matrix_append_mem(wire, cap, len, text, strlen(text));
+}
+
+static int
+matrix_appendf(char *wire, size_t cap, size_t *len, const char *fmt, ...) {
+    va_list ap;
+    int n;
+
+    if (*len >= cap) return 0;
+    va_start(ap, fmt);
+    n = vsnprintf(wire + *len, cap - *len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *len) return 0;
+    *len += (size_t)n;
+    return 1;
+}
+
+static int
+build_matrix_wire(char *wire, size_t cap,
+                  MatrixVersion version, MatrixHost host,
+                  MatrixTE te, MatrixCL cl,
+                  MatrixHeadShape shape, MatrixChunkWire chunk_wire,
+                  size_t *header_len) {
+    static const int minors[] = { 0, 1, 2 };
+    size_t len = 0;
+    size_t body_len = sizeof(matrix_body) - 1;
+
+    wire[0] = '\0';
+    if (!matrix_appendf(wire, cap, &len,
+                        "POST /api/v1/scan/url HTTP/1.%d\r\n", minors[version]))
+        return 0;
+
+    if (host == MH_VALID) {
+        if (!matrix_append(wire, cap, &len, "Host: x\r\n")) return 0;
+    } else if (host == MH_DUPLICATE) {
+        if (!matrix_append(wire, cap, &len, "Host: x\r\nHost: x\r\n")) return 0;
+    } else if (host == MH_INVALID) {
+        if (!matrix_append(wire, cap, &len, "Host: bad/host\r\n")) return 0;
+    }
+
+    if (te == MTE_CHUNKED) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding: chunked\r\n")) return 0;
+    } else if (te == MTE_UNSUPPORTED) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding: gzip, chunked\r\n")) return 0;
+    } else if (te == MTE_NONFINAL) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding: chunked, gzip\r\n")) return 0;
+    } else if (te == MTE_GZIP_ONLY) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding: gzip\r\n")) return 0;
+    } else if (te == MTE_EMPTY) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding:\r\n")) return 0;
+    } else if (te == MTE_PARAMS) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding: chunked;ext=yes\r\n")) return 0;
+    } else if (te == MTE_DUPLICATE) {
+        if (!matrix_append(wire, cap, &len,
+                           "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"))
+            return 0;
+    } else if (te == MTE_FIELDS_UNSUPPORTED) {
+        if (!matrix_append(wire, cap, &len,
+                           "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"))
+            return 0;
+    } else if (te == MTE_FIELDS_NONFINAL) {
+        if (!matrix_append(wire, cap, &len,
+                           "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n"))
+            return 0;
+    } else if (te == MTE_EMPTY_ELEMENT) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding: gzip,, chunked\r\n")) return 0;
+    } else if (te == MTE_TRAILING_COMMA) {
+        if (!matrix_append(wire, cap, &len, "Transfer-Encoding: chunked,\r\n")) return 0;
+    }
+
+    if (cl == MCL_VALID) {
+        if (!matrix_appendf(wire, cap, &len, "Content-Length: %zu\r\n", body_len)) return 0;
+    } else if (cl == MCL_DUPLICATE) {
+        if (!matrix_appendf(wire, cap, &len,
+                            "Content-Length: %zu\r\nContent-Length: %zu\r\n",
+                            body_len, body_len))
+            return 0;
+    } else if (cl == MCL_INVALID) {
+        if (!matrix_append(wire, cap, &len, "Content-Length: 1x\r\n")) return 0;
+    } else if (cl == MCL_OVER) {
+        if (!matrix_appendf(wire, cap, &len, "Content-Length: %zu\r\n",
+                            (size_t)MAX_BODY + 1))
+            return 0;
+    } else if (cl == MCL_ZERO) {
+        if (!matrix_append(wire, cap, &len, "Content-Length: 0\r\n")) return 0;
+    } else if (cl == MCL_LEADING_ZEROS) {
+        if (!matrix_appendf(wire, cap, &len, "Content-Length: 000%zu\r\n", body_len)) return 0;
+    } else if (cl == MCL_DUP_CONFLICT) {
+        if (!matrix_appendf(wire, cap, &len,
+                            "Content-Length: %zu\r\nContent-Length: %zu\r\n",
+                            body_len, body_len + 1))
+            return 0;
+    }
+
+    if (shape == MHS_MALFORMED) {
+        if (!matrix_append(wire, cap, &len, "X-Matrix-Bad : yes\r\n")) return 0;
+    } else if (shape == MHS_OVERCAP) {
+        if (!matrix_append(wire, cap, &len, "X-Matrix-Pad: ")) return 0;
+        if (len >= cap || (size_t)MAX_HEADER > cap - 1 - len) return 0;
+        memset(wire + len, 'a', (size_t)MAX_HEADER);
+        len += (size_t)MAX_HEADER;
+        wire[len] = '\0';
+        if (!matrix_append(wire, cap, &len, "\r\n")) return 0;
+    } else if (shape == MHS_EXACT_CAP) {
+        static const char pad_prefix[] = "X-Matrix-Pad: ";
+        size_t fixed_suffix = 4;  /* padding line CRLF plus the header terminator */
+        size_t pad_len;
+
+        if ((size_t)MAX_HEADER < len + sizeof(pad_prefix) - 1 + fixed_suffix) return 0;
+        pad_len = (size_t)MAX_HEADER - len - (sizeof(pad_prefix) - 1) - fixed_suffix;
+        if (!matrix_append_mem(wire, cap, &len, pad_prefix, sizeof(pad_prefix) - 1)) return 0;
+        if (len >= cap || pad_len > cap - 1 - len) return 0;
+        memset(wire + len, 'a', pad_len);
+        len += pad_len;
+        wire[len] = '\0';
+        if (!matrix_append(wire, cap, &len, "\r\n")) return 0;
+    }
+
+    if (!matrix_append(wire, cap, &len, "\r\n")) return 0;
+    /* The shape axis is an independent precondition, not something inferred
+     * from the server's response: exact means exactly MAX_HEADER including
+     * the terminator, and over-cap means at least one byte beyond it. */
+    if (shape == MHS_EXACT_CAP && len != (size_t)MAX_HEADER) return 0;
+    if (shape == MHS_OVERCAP && len <= (size_t)MAX_HEADER) return 0;
+    if ((shape == MHS_CLEAN || shape == MHS_MALFORMED) && len > (size_t)MAX_HEADER) return 0;
+    *header_len = len;
+
+    if (te != MTE_NONE) {
+        if (chunk_wire == MCW_VALID) {
+            if (!matrix_appendf(wire, cap, &len, "%zx\r\n", body_len) ||
+                !matrix_append_mem(wire, cap, &len, matrix_body, body_len) ||
+                !matrix_append(wire, cap, &len, "\r\n0\r\n\r\n"))
+                return 0;
+        } else if (chunk_wire == MCW_MALFORMED) {
+            if (!matrix_append(wire, cap, &len, "ZZ\r\n") ||
+                !matrix_append_mem(wire, cap, &len, matrix_body, body_len) ||
+                !matrix_append(wire, cap, &len, "\r\n0\r\n\r\n"))
+                return 0;
+        } else {
+            if (!matrix_appendf(wire, cap, &len, "%zx\r\n", body_len) ||
+                !matrix_append_mem(wire, cap, &len, matrix_body, 5))
+                return 0;
+        }
+    } else {
+        /* Even a byte-for-byte JSON body is not part of the request when no
+         * framing field exists; CL-framed cases declare exactly this length. */
+        if (!matrix_append_mem(wire, cap, &len, matrix_body, body_len)) return 0;
+    }
+    return 1;
+}
+
+/* Return the fixed negative REQ_* outcome, or 1 for a request that must be
+ * framed successfully. Positive outcomes are length-checked by the caller so
+ * a correct status cannot hide a wrong body extent. */
+static int
+matrix_expected_status(MatrixVersion version, MatrixHost host,
+                       MatrixTE te, MatrixCL cl,
+                       MatrixHeadShape shape, MatrixChunkWire chunk_wire) {
+    int minor = version == MV_10 ? 0 : 1;
+
+    if (shape == MHS_OVERCAP) return REQ_HEADER_TOO_LARGE;
+    if (shape == MHS_MALFORMED) return REQ_BAD_HEADER_SYNTAX;
+    if (host == MH_DUPLICATE || host == MH_INVALID) return REQ_BAD_HOST;
+    if (host == MH_ABSENT && minor >= 1) return REQ_BAD_HOST;
+
+    if (minor == 0 && te != MTE_NONE) return REQ_BAD_TRANSFER_ENCODING;
+
+    if (te == MTE_CHUNKED) {
+        if (chunk_wire == MCW_MALFORMED) return REQ_BAD_TRANSFER_ENCODING;
+        if (chunk_wire == MCW_INCOMPLETE) return REQ_INCOMPLETE_BODY;
+        return 1;
+    }
+    if (te == MTE_UNSUPPORTED || te == MTE_FIELDS_UNSUPPORTED)
+        return REQ_UNSUPPORTED_TRANSFER_ENCODING;
+    if (te != MTE_NONE) return REQ_BAD_TRANSFER_ENCODING;
+
+    if (cl == MCL_NONE || cl == MCL_VALID || cl == MCL_ZERO ||
+        cl == MCL_LEADING_ZEROS) return 1;
+    if (cl == MCL_OVER) return REQ_TOO_LARGE;
+    return REQ_BAD_CONTENT_LENGTH;
+}
+
+static int
+run_matrix_case(MatrixVersion version, MatrixHost host,
+                MatrixTE te, MatrixCL cl,
+                MatrixHeadShape shape, MatrixChunkWire chunk_wire,
+                int *got) {
+    static char wire[MAX_HEADER + 4096];
+    static char buf[MAX_REQUEST + 1];
+    size_t header_len = 0;
+    size_t body_len = 0;
+    size_t logical_len;
+    int expected;
+    int rc;
+
+    if (!build_matrix_wire(wire, sizeof(wire), version, host, te, cl,
+                           shape, chunk_wire, &header_len)) {
+        *got = -999;
+        return 0;
+    }
+    expected = matrix_expected_status(version, host, te, cl, shape, chunk_wire);
+    rc = read_wire_request(wire, strlen(wire), buf, sizeof(buf));
+    *got = rc;
+    if (expected <= 0) return rc == expected;
+    if (te == MTE_CHUNKED || cl == MCL_VALID || cl == MCL_LEADING_ZEROS)
+        body_len = sizeof(matrix_body) - 1;
+    logical_len = header_len + body_len;
+    if (rc != (int)logical_len) return 0;
+    if (body_len > 0 && memcmp(buf + header_len, matrix_body, body_len) != 0) return 0;
+    return buf[logical_len] == '\0';
+}
+
+static size_t
+run_matrix_group(MatrixHeadShape shape, MatrixChunkWire chunk_wire,
+                 size_t expected_cases, MatrixMismatch *first) {
+    size_t cases = 0;
+    size_t mismatches = 0;
+    int version;
+    int host;
+    int te;
+    int cl;
+
+    memset(first, 0, sizeof(*first));
+    for (version = 0; version < 3; version++) {
+        for (host = 0; host < 4; host++) {
+            for (te = 0; te < 12; te++) {
+                for (cl = 0; cl < 8; cl++) {
+                    int got = 0;
+                    cases++;
+                    if (!run_matrix_case((MatrixVersion)version, (MatrixHost)host,
+                                         (MatrixTE)te, (MatrixCL)cl,
+                                         shape, chunk_wire, &got)) {
+                        if (mismatches == 0) {
+                            first->version = (MatrixVersion)version;
+                            first->host = (MatrixHost)host;
+                            first->te = (MatrixTE)te;
+                            first->cl = (MatrixCL)cl;
+                            first->shape = shape;
+                            first->chunk_wire = chunk_wire;
+                            first->expected = matrix_expected_status(first->version, first->host,
+                                                                     first->te, first->cl,
+                                                                     shape, chunk_wire);
+                            first->got = got;
+                        }
+                        mismatches++;
+                    }
+                }
+            }
+        }
+    }
+    if (cases != expected_cases) mismatches++;
+    return mismatches;
+}
+
+static void
+print_matrix_mismatch(const MatrixMismatch *m, size_t mismatches) {
+    printf("    first mismatch (%zu total): %s host=%s te=%s cl=%s shape=%s chunk=%s expected=%d got=%d\n",
+           mismatches,
+           matrix_version_names[m->version], matrix_host_names[m->host],
+           matrix_te_names[m->te], matrix_cl_names[m->cl],
+           matrix_shape_names[m->shape], matrix_chunk_names[m->chunk_wire],
+           m->expected, m->got);
+}
+
+static void t_framing_core_matrix(void) {
+    MatrixMismatch first;
+    size_t mismatches;
+
+    TEST("framing matrix: version x host x TE x CL (1152 cases)");
+    mismatches = run_matrix_group(MHS_CLEAN, MCW_VALID, 1152, &first);
+    if (mismatches == 0) PASS();
+    else {
+        FAIL("at least one framing combination diverged from the fixed table");
+        print_matrix_mismatch(&first, mismatches);
+    }
+}
+
+static void t_framing_head_precedence_matrix(void) {
+    MatrixMismatch first_bad;
+    MatrixMismatch first_cap;
+    MatrixMismatch first_exact;
+    size_t bad_mismatches;
+    size_t cap_mismatches;
+    size_t exact_mismatches;
+
+    TEST("framing matrix: malformed/cap boundary head precedence (3456 cases)");
+    bad_mismatches = run_matrix_group(MHS_MALFORMED, MCW_VALID, 1152, &first_bad);
+    cap_mismatches = run_matrix_group(MHS_OVERCAP, MCW_VALID, 1152, &first_cap);
+    exact_mismatches = run_matrix_group(MHS_EXACT_CAP, MCW_VALID, 1152, &first_exact);
+    if (bad_mismatches == 0 && cap_mismatches == 0 && exact_mismatches == 0) PASS();
+    else {
+        FAIL("head validation did not precede framing uniformly");
+        if (bad_mismatches != 0) print_matrix_mismatch(&first_bad, bad_mismatches);
+        if (cap_mismatches != 0) print_matrix_mismatch(&first_cap, cap_mismatches);
+        if (exact_mismatches != 0) print_matrix_mismatch(&first_exact, exact_mismatches);
+    }
+}
+
+/* Valid chunked wires are already fully crossed in the 4,608 core/head
+ * cases above. Only malformed and incomplete wires are repeated across the
+ * validation axes here: a valid body cannot distinguish whether head/Host
+ * validation truly preceded decoding, while these two cannot produce the
+ * same outcome if the order is wrong. */
+static void t_framing_chunk_wire_matrix(void) {
+    size_t cases = 0;
+    size_t mismatches = 0;
+    MatrixMismatch first;
+    int version;
+    int host;
+    int shape;
+    int cl;
+    int chunk_wire;
+
+    TEST("framing matrix: malformed/incomplete chunk precedence (768 cases)");
+    memset(&first, 0, sizeof(first));
+    for (version = 0; version < 3; version++) {
+        for (host = 0; host < 4; host++) {
+            for (shape = 0; shape < 4; shape++) {
+                for (cl = 0; cl < 8; cl++) {
+                    for (chunk_wire = 1; chunk_wire < 3; chunk_wire++) {
+                        int got = 0;
+                        cases++;
+                        if (!run_matrix_case((MatrixVersion)version, (MatrixHost)host,
+                                             MTE_CHUNKED, (MatrixCL)cl,
+                                             (MatrixHeadShape)shape,
+                                             (MatrixChunkWire)chunk_wire,
+                                             &got)) {
+                            if (mismatches == 0) {
+                                first.version = (MatrixVersion)version;
+                                first.host = (MatrixHost)host;
+                                first.te = MTE_CHUNKED;
+                                first.cl = (MatrixCL)cl;
+                                first.shape = (MatrixHeadShape)shape;
+                                first.chunk_wire = (MatrixChunkWire)chunk_wire;
+                                first.expected = matrix_expected_status(first.version, first.host,
+                                                                        first.te, first.cl,
+                                                                        first.shape,
+                                                                        first.chunk_wire);
+                                first.got = got;
+                            }
+                            mismatches++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (cases == 768 && mismatches == 0) PASS();
+    else {
+        FAIL("chunk wire state did not keep the fixed validation/framing priority");
+        print_matrix_mismatch(&first, mismatches + (cases == 768 ? 0 : 1));
+    }
+}
+
 static void t_drain_consumes_until_peer_eof(void) {
     static const char input[] = "abcdef";
     int sv[2];
@@ -1115,6 +1571,9 @@ int main(void) {
     t_te_incomplete_chunk_rejected();
     t_te_chunk_cap();
     t_http10_transfer_encoding_is_faulty();
+    t_framing_core_matrix();
+    t_framing_head_precedence_matrix();
+    t_framing_chunk_wire_matrix();
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();

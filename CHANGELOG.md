@@ -214,6 +214,16 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
   above the 65% gate.
 
 ### Added
+- **`hlse-server` request-framing regression coverage is now structural rather
+  than example-based.** A socketpair-backed generator cross-checks 5,376
+  exact-wire cases drawn from HTTP/1.0/1.1/1.2, Host presence/multiplicity/
+  validity, Transfer-Encoding presence and list shape, Content-Length presence
+  and value shape, malformed/exact-cap/over-cap header blocks, and valid/
+  malformed/incomplete chunk wires against the fixed individual contracts
+  and RFC 9112 message-body-length precedence. Positive cases also verify
+  the exact decoded or declared body extent, so a correct status cannot hide
+  a framing-boundary shift. This is test coverage only; server runtime
+  behavior is unchanged. +3 server unit matrix groups.
 - **`text`: SNS型投資詐欺 (invite-only investment groups with guaranteed
   returns).** Probing the Japanese scam themes found the canonical pitch
   (*月利30%… LINEグループに無料招待… 先生の推奨銘柄で必ず儲かります*) scoring
