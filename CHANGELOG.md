@@ -258,6 +258,16 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
   above the 65% gate.
 
 ### Added
+- **`hlse-server` accept-loop cleanup-queue overflow behavior now has repeatable
+  measurement coverage.** The fixed-size handoff queue is exercised beyond its
+  boundary with externally created 429/503 preconditions, preloaded/late/trickled
+  input, and zero through maximum-size wire images; the probe records exact
+  response outcomes, write-side errors, accept latency, and optionally Linux
+  `/proc`-observed server socket lifetimes rather than reducing those races to
+  a classifier guess. A unit case also pins the drain's total deadline under
+  continuous input that keeps resetting the quiet deadline. This is test
+  coverage only; server runtime behavior is unchanged. +1 server unit case and
+  `tests/acceptqueue_probe.py`.
 - **`hlse-server` request-read segmentation independence is now regression-pinned.**
   The 5,376-case framing matrix fixed the meaning of complete wire images but
   always wrote each image before reading it, leaving open whether the same
