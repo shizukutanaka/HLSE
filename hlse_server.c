@@ -668,6 +668,7 @@ serve_static(ConnCtx *cx, const char *path) {
     struct stat st;
     char *contents;
     ssize_t rd;
+    int path_len;
 
     if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
         fname = "index.html"; ctype = "text/html; charset=utf-8";
@@ -679,7 +680,11 @@ serve_static(ConnCtx *cx, const char *path) {
         return 0;  /* not a static route */
     }
 
-    snprintf(fullpath, sizeof(fullpath), "%s/%s", g_webroot, fname);
+    path_len = snprintf(fullpath, sizeof(fullpath), "%s/%s", g_webroot, fname);
+    if (path_len < 0 || (size_t)path_len >= sizeof(fullpath)) {
+        send_error(cx, 500, "Internal Server Error", "asset unreadable");
+        return 1;
+    }
     ffd = open(fullpath, O_RDONLY);
     if (ffd < 0) {
         if (errno == ENOENT) {
@@ -689,7 +694,12 @@ serve_static(ConnCtx *cx, const char *path) {
         }
         return 1;
     }
-    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
+    if (fstat(ffd, &st) != 0) {
+        close(ffd);
+        send_error(cx, 500, "Internal Server Error", "asset unreadable");
+        return 1;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
         close(ffd);
         send_error(cx, 404, "Not Found", "asset unavailable");
         return 1;

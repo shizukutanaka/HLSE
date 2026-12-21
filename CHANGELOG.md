@@ -5,6 +5,18 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` no longer classifies internal static-asset access failures
+  as unavailable assets.** A failed `fstat(2)` and an overlong `--webroot`
+  whose fixed asset path was silently truncated both converged on the same
+  404 "asset unavailable" response as a directory or over-cap file, even
+  though the server had not established either fact. Static path assembly is
+  now truncation-checked, `fstat` failure is handled separately, and both
+  server-side access failures use the existing explicit 500 "asset
+  unreadable" response. Genuine absence (`ENOENT`), non-regular files, the
+  4 MiB cap, successful bodies, and all other static responses are unchanged.
+  +3 server unit cases with deterministic `fstat`, allocation-failure, and
+  truncated-path fault fixtures; the API reference and man page response
+  tables are synchronized with the new classification.
 - **HTTP server error documentation now matches the measured implementation.**
   `docs/API.md` was missing the 414/431/500/501/505 response families and
   compressed many distinct 400/404 conditions into one row, while

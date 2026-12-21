@@ -211,9 +211,8 @@ A POST target is not one of the four scan endpoints:
 A fixed static-route asset is absent (\fBopen\fP fails with \fBENOENT\fP):
 \fB{"error":"asset not found (is --webroot correct?)"}\fP.
 .IP \(bu 2
-A fixed static-route asset cannot be represented as a regular file at most
-4 MiB long (\fBfstat\fP fails, it is not regular, or it is over the cap):
-\fB{"error":"asset unavailable"}\fP.
+An opened fixed static-route asset is not a regular file or is over the 4 MiB
+cap: \fB{"error":"asset unavailable"}\fP.
 .RE
 .TP
 .B "405 Method Not Allowed"
@@ -251,8 +250,10 @@ rejected as soon as it crosses the cap:
 One of these static-asset failures applies:
 .RS
 .IP \(bu 2
-Opening the asset fails for a reason other than \fBENOENT\fP (for example,
-permission denial): \fB{"error":"asset unreadable"}\fP.
+The asset path cannot be assembled in the server's bounded buffer because the
+webroot is too long, opening the assembled path fails for a reason other than
+\fBENOENT\fP (for example, permission denial), or \fBfstat\fP on the opened
+asset fails: \fB{"error":"asset unreadable"}\fP.
 .IP \(bu 2
 Memory for the asset contents cannot be allocated:
 \fB{"error":"oom"}\fP.
