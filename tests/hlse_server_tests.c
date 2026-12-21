@@ -1958,13 +1958,14 @@ static void t_read_segmentation_independence(void) {
     static unsigned char te_incomplete[256];
     static unsigned char te_cl[256];
     static unsigned char te10[256];
+    static unsigned char head_nul[256];
     static unsigned char header_exact[MAX_HEADER + 16];
     static unsigned char header_over[MAX_HEADER + 16];
     static unsigned char cl_cap[MAX_REQUEST + 128];
     static unsigned char cl_cap_short[MAX_REQUEST + 128];
     static unsigned char chunk_cap[MAX_REQUEST + 128];
     static unsigned char chunk_over[MAX_REQUEST + 128];
-    SegCase cases[19];
+    SegCase cases[20];
     size_t ncase = 0;
     size_t len;
     size_t header_len;
@@ -2050,6 +2051,11 @@ static void t_read_segmentation_independence(void) {
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "0\r\n\r\n";
+    static const char head_nul_wire[] =
+        "GET /api/v1/he\0"
+        "alth HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n";
 
 #define ADD_STATIC_CASE(field, literal, case_name, expect, explen) do { \
         len = seg_copy_static(field, sizeof(field), (literal), sizeof(literal) - 1); \
@@ -2079,6 +2085,7 @@ static void t_read_segmentation_independence(void) {
     ADD_STATIC_CASE(te_incomplete, te_incomplete_wire, "te-incomplete", REQ_INCOMPLETE_BODY, 0);
     ADD_STATIC_CASE(te_cl, te_cl_wire, "te-cl-precedence", 1, 0);
     ADD_STATIC_CASE(te10, te10_wire, "te-http10", REQ_BAD_TRANSFER_ENCODING, 0);
+    ADD_STATIC_CASE(head_nul, head_nul_wire, "head-nul-target", REQ_BAD_REQUEST_LINE, 0);
 #undef ADD_STATIC_CASE
 
     /* The chunked positive logical length is the header plus the 28 decoded
@@ -2211,7 +2218,7 @@ static void t_read_segmentation_independence(void) {
 
     TEST("read segmentation: interpretation independent of read boundaries");
     memset(&stats, 0, sizeof(stats));
-    if (ncase != 19) {
+    if (ncase != 20) {
         stats.harness_errors++;
     } else {
         for (i = 0; i < ncase; i++) seg_run_case(&cases[i], &stats);
@@ -2228,6 +2235,95 @@ static void t_read_segmentation_independence(void) {
                stats.first_pattern ? stats.first_pattern : "none",
                stats.first_cut, stats.expected, stats.got,
                stats.mismatches, stats.harness_errors, stats.comparisons);
+    }
+}
+
+/* NUL and the other control octets are not C string terminators or formatting
+ * noise on the wire: they are input bytes with position-specific HTTP grammar.
+ * These builders keep explicit lengths end-to-end so an embedded NUL cannot
+ * make the test itself look at a shorter wire than the server received. */
+typedef enum {
+    CTL_HEAD_REQUEST_LINE = 0,
+    CTL_HEAD_FIELD_NAME = 1,
+    CTL_HEAD_FIELD_VALUE = 2
+} CtlHeadKind;
+
+typedef struct {
+    const char *name;
+    const char *prefix;
+    const char *suffix;
+    CtlHeadKind kind;
+} CtlHeadPosition;
+
+static int
+ctl_build_insertion(unsigned char *wire, size_t cap,
+                    const char *prefix, unsigned char c, const char *suffix,
+                    size_t *out_len) {
+    size_t len = 0;
+
+    if (!seg_append_mem(wire, cap, &len, prefix, strlen(prefix))) return 0;
+    if (!seg_append_mem(wire, cap, &len, &c, 1)) return 0;
+    if (!seg_append_mem(wire, cap, &len, suffix, strlen(suffix))) return 0;
+    *out_len = len;
+    return 1;
+}
+
+static void t_control_head_matrix(void) {
+    static const CtlHeadPosition positions[] = {
+        { "method", "G", "T /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n", CTL_HEAD_REQUEST_LINE },
+        { "target", "GET /api/v1/he", "alth HTTP/1.1\r\nHost: x\r\n\r\n", CTL_HEAD_REQUEST_LINE },
+        { "version", "GET /api/v1/health HTTP/1.", "1\r\nHost: x\r\n\r\n", CTL_HEAD_REQUEST_LINE },
+        { "field-name", "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nX-Ctr", "ol: v\r\n\r\n", CTL_HEAD_FIELD_NAME },
+        { "field-value", "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nX-Control: va", "l\r\n\r\n", CTL_HEAD_FIELD_VALUE }
+    };
+    size_t pos;
+    size_t cases = 0;
+    size_t mismatches = 0;
+    size_t first_pos = 0;
+    unsigned int first_octet = 0;
+    int first_expected = 0;
+    int first_got = 0;
+    unsigned int c;
+
+    TEST("control matrix: head octets keep position-specific grammar");
+    for (pos = 0; pos < sizeof(positions) / sizeof(positions[0]); pos++) {
+        for (c = 0; c <= 0x7f; c++) {
+            unsigned char wire[256];
+            char buf[512];
+            size_t len = 0;
+            int expected;
+            int rc;
+
+            if (c > 0x1f && c != 0x7f) continue;
+            if (!ctl_build_insertion(wire, sizeof(wire), positions[pos].prefix,
+                                     (unsigned char)c, positions[pos].suffix, &len))
+                break;
+            if (positions[pos].kind == CTL_HEAD_FIELD_VALUE && c == '\t')
+                expected = (int)len;
+            else if (positions[pos].kind == CTL_HEAD_REQUEST_LINE)
+                expected = REQ_BAD_REQUEST_LINE;
+            else
+                expected = REQ_BAD_HEADER_SYNTAX;
+            rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+            cases++;
+            if (rc != expected) {
+                if (mismatches == 0) {
+                    first_pos = pos;
+                    first_octet = c;
+                    first_expected = expected;
+                    first_got = rc;
+                }
+                mismatches++;
+            }
+        }
+    }
+    if (cases == 165 && mismatches == 0) PASS();
+    else {
+        FAIL("a control octet in the head was not classified by its position");
+        printf("    first mismatch: position=%s octet=%02x expected=%d got=%d "
+               "(mismatches=%zu cases=%zu)\n",
+               positions[first_pos].name, first_octet, first_expected, first_got,
+               mismatches, cases);
     }
 }
 
@@ -2374,6 +2470,7 @@ int main(void) {
     t_framing_head_precedence_matrix();
     t_framing_chunk_wire_matrix();
     t_read_segmentation_independence();
+    t_control_head_matrix();
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();

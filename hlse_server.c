@@ -742,6 +742,26 @@ find_crlf(const char *buf, size_t pos, size_t end, size_t *out) {
     return 0;
 }
 
+/* Find the end of the header block in the first `len` received octets. This
+ * deliberately does not use strstr: an attacker-controlled NUL earlier in the
+ * head is malformed input to be classified by the grammar validators, not a
+ * C-string terminator that hides the CRLFCRLF boundary behind it. Returns the
+ * byte immediately after the terminator. */
+static int
+find_header_end(const char *buf, size_t len, size_t *out) {
+    size_t pos = 0;
+
+    while (pos + 3 < len) {
+        if (buf[pos] == '\r' && buf[pos + 1] == '\n' &&
+            buf[pos + 2] == '\r' && buf[pos + 3] == '\n') {
+            *out = pos + 4;
+            return 1;
+        }
+        pos++;
+    }
+    return 0;
+}
+
 /* Parse and validate the request line, using only the whitespace leniency
  * RFC 9112 explicitly permits. Unlike sscanf, this requires exactly three
  * whitespace-delimited words: method, request-target, and HTTP-version. That
@@ -1502,10 +1522,10 @@ read_request(int fd, char *buf, size_t cap, RequestLine *request_line) {
         buf[total] = '\0';
 
         if (!have_headers) {
-            char *sep = strstr(buf, "\r\n\r\n");
-            if (sep) {
+            size_t sep = 0;
+            if (find_header_end(buf, total, &sep)) {
                 int te_status;
-                header_end = (size_t)(sep - buf) + 4;
+                header_end = sep;
                 if (header_end > header_limit) return REQ_HEADER_TOO_LARGE;
                 have_headers = 1;
                 {

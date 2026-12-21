@@ -5,6 +5,18 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` no longer lets an embedded NUL hide the request-head
+  terminator.** The reader searched for CRLFCRLF with `strstr`, so a NUL in
+  the request line or a header field made a complete wire image look like an
+  unfinished header block; the grammar validators never ran and the response
+  was the position-independent "incomplete request headers" class instead of
+  the existing malformed-request-line or malformed-header-field class. The
+  header terminator search is now explicitly length-bounded rather than a C
+  string scan. NUL and other invalid control octets reach the validators,
+  while RFC-permitted whitespace remains unchanged (including HTAB in field
+  content and the request-line whitespace leniency already covered by the
+  suite). +1 server unit case (165 position×octet measurements plus
+  segmentation coverage) and +2 server integration cases.
 - **`hlse-server` accept-loop rejections now survive unread client input
   without delaying later accepts.** The per-IP 429 and concurrency-cap 503
   responses are written before the request is read; closing immediately
