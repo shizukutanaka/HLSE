@@ -1265,10 +1265,100 @@ hex_digit_value(unsigned char c) {
     return -1;
 }
 
+static int
+is_qdtext(unsigned char c) {
+    return c == '\t' || c == ' ' || c == 0x21 ||
+           (c >= 0x23 && c <= 0x5b) || (c >= 0x5d && c <= 0x7e) || c >= 0x80;
+}
+
+static int
+is_quoted_pair_char(unsigned char c) {
+    return c == '\t' || c == ' ' || (c >= 0x21 && c <= 0x7e) || c >= 0x80;
+}
+
+/* Parse one chunk extension value, token or quoted-string, advancing *pos
+ * past it. The value's metadata is deliberately not interpreted; this parser
+ * only establishes where the RFC grammar says the value ends and which octets
+ * may occur there. Quoted-string is the difference between HTAB being valid
+ * inside quotes and being malformed inside an unquoted token. */
+static int
+parse_chunk_ext_value(const char *line, size_t len, size_t *posp) {
+    size_t pos = *posp;
+
+    if (pos < len && line[pos] == '"') {
+        int closed = 0;
+
+        pos++;
+        while (pos < len) {
+            unsigned char c = (unsigned char)line[pos];
+            if (c == '"') {
+                pos++;
+                closed = 1;
+                break;
+            }
+            if (c == '\\') {
+                pos++;
+                if (pos >= len || !is_quoted_pair_char((unsigned char)line[pos]))
+                    return 0;
+                pos++;
+                continue;
+            }
+            if (!is_qdtext(c)) return 0;
+            pos++;
+        }
+        if (!closed) return 0;
+    } else {
+        size_t start = pos;
+
+        while (pos < len && is_token_char((unsigned char)line[pos])) pos++;
+        if (pos == start) return 0;
+    }
+    *posp = pos;
+    return 1;
+}
+
+/* Validate chunk-ext's RFC 9112 grammar while still ignoring the extensions
+ * themselves, as HTTP requires for unrecognized per-chunk metadata:
+ * *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ).
+ * Without this structural pass a control octet after the first semicolon is
+ * neither part of the ignored metadata nor rejected; it simply disappears
+ * into a byte range nobody validated. */
+static int
+validate_chunk_ext(const char *line, size_t len, size_t pos) {
+    while (pos < len) {
+        size_t name_start;
+
+        while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+        if (pos >= len || line[pos] != ';') return 0;
+        pos++;
+        while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+
+        name_start = pos;
+        while (pos < len && is_token_char((unsigned char)line[pos])) pos++;
+        if (pos == name_start) return 0;
+
+        /* BWS after a bare extension name belongs to the next repetition only
+         * when a semicolon actually follows it. Look past it for '=' without
+         * consuming it otherwise, so trailing whitespace at end-of-line cannot
+         * become part of no grammar production at all. */
+        {
+            size_t after_ws = pos;
+            while (after_ws < len && (line[after_ws] == ' ' || line[after_ws] == '\t')) after_ws++;
+            if (after_ws < len && line[after_ws] == '=') {
+                pos = after_ws + 1;
+                while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+                if (!parse_chunk_ext_value(line, len, &pos)) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 /* Parse a chunk-size line. Chunk extensions are ignored as HTTP requires, but
- * the size itself must be hexadecimal and representable within the server's
- * body cap. Returns 0 on success, 1 when the size is over MAX_BODY, and -1
- * for malformed syntax. */
+ * their grammar still has to be parsed in order to ignore the extension bytes
+ * rather than arbitrary undiagnosed octets. The size itself must be hexadecimal
+ * and representable within the server's body cap. Returns 0 on success, 1 when
+ * the size is over MAX_BODY, and -1 for malformed syntax. */
 static int
 parse_chunk_size_line(const char *line, size_t len, size_t *out) {
     size_t pos = 0;
@@ -1303,6 +1393,7 @@ parse_chunk_size_line(const char *line, size_t len, size_t *out) {
         return 0;
     }
     if (line[pos] != ';') return -1;
+    if (!validate_chunk_ext(line, len, pos)) return -1;
     if (too_large) return 1;
     *out = n;
     return 0;

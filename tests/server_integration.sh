@@ -163,6 +163,18 @@ elif mode == 'te-chunked':
 elif mode == 'te-split-trailer':
     lines = [b'tRaNsFeR-eNcOdInG:  cHuNkEd \t\r\n']
     payload = split_chunked
+elif mode in ('te-ext-nul', 'te-ext-ctl', 'te-ext-del', 'te-ext-quoted-tab'):
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    size_hex = hex(len(body))[2:].encode('ascii')
+    if mode == 'te-ext-nul':
+        size_line = size_hex + b';x=a\x00b'
+    elif mode == 'te-ext-ctl':
+        size_line = size_hex + b';x=a\x01b'
+    elif mode == 'te-ext-del':
+        size_line = size_hex + b';x=a\x7fb'
+    else:
+        size_line = size_hex + b';x="a\tb"'
+    payload = size_line + b'\r\n' + body + b'\r\n0\r\n\r\n'
 elif mode == 'te-cl-precedence':
     lines = [b'Transfer-Encoding: chunked\r\n', b'Content-Length: 65537\r\n']
     payload = chunked
@@ -820,6 +832,14 @@ check "transfer-encoding chunked decodes to JSON" \
   "$(raw_post te-chunked)" '200 {"kind":"url"'
 check "transfer-encoding split chunks/trailer decode" \
   "$(raw_post te-split-trailer)" '200 {"kind":"url"'
+check "chunk extension NUL rejected" \
+  "$(raw_post te-ext-nul)" '400 {"error":"invalid Transfer-Encoding"}'
+check "chunk extension C0 control rejected" \
+  "$(raw_post te-ext-ctl)" '400 {"error":"invalid Transfer-Encoding"}'
+check "chunk extension DEL rejected" \
+  "$(raw_post te-ext-del)" '400 {"error":"invalid Transfer-Encoding"}'
+check "chunk extension quoted HTAB remains valid" \
+  "$(raw_post te-ext-quoted-tab)" '200 {"kind":"url"'
 check "transfer-encoding overrides content-length" \
   "$(raw_post te-cl-precedence)" '200 {"kind":"url"'
 check "raw bytes do not satisfy chunked transfer-encoding" \
