@@ -5,6 +5,19 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` accept-loop rejections now survive unread client input
+  without delaying later accepts.** The per-IP 429 and concurrency-cap 503
+  responses are written before the request is read; closing immediately
+  afterward could reset the connection, truncating or invalidating an
+  otherwise complete rejection when a client was descheduled before its own
+  half-close. Response bytes, status codes, rate and concurrency limits are
+  unchanged, and the response/write-side half-close still happen in the
+  accept loop. Only the bounded input discard and final close are handed to
+  a single cleanup worker with a fixed-size descriptor queue, so close-time
+  hygiene cannot become unbounded threads or memory and overflow falls back
+  to the prior immediate close rather than blocking acceptance. +2 server
+  integration cases, plus a repeatable accept-loop measurement probe under
+  `tests/acceptloop_probe.py`.
 - **`hlse-server` early rejections now survive ordinary connection-close races.**
   Requests rejected before their input was consumed — including an over-cap
   header, malformed request/field grammar, invalid `Host`, or oversized body —

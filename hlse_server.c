@@ -108,6 +108,7 @@
  * socket, never an open-ended wait for a client that keeps streaming. */
 #define ERROR_DRAIN_QUIET_MS    50
 #define ERROR_DRAIN_TOTAL_MS   250
+#define REJECT_CLOSE_QUEUE     128   /* bounded close-time handoff queue */
 
 /* Overridden at install time (see Makefile `install` target) to bake in the
  * deployed asset path (e.g. $(PREFIX)/share/hlse/web), so an installed
@@ -414,6 +415,84 @@ drain_unread_input(int fd, size_t max_bytes, int quiet_ms, int total_ms) {
         last_activity = monotonic_ms();
     }
     return drained;
+}
+
+/* Accept-loop rejections cannot drain in the accepting thread: even the
+ * short bounded drain would delay every later accept while a client holds
+ * its write side open. They are instead handed to one bounded cleanup
+ * worker. The queue is fixed-size, so a rejection burst cannot turn close
+ * hygiene into unbounded threads or memory; overflow falls back to the
+ * previous immediate close after the response and write half-close. */
+static int g_reject_close_fds[REJECT_CLOSE_QUEUE];
+static size_t g_reject_close_head;
+static size_t g_reject_close_len;
+static pthread_mutex_t g_reject_close_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_reject_close_cond = PTHREAD_COND_INITIALIZER;
+static int g_reject_close_worker_ready;
+
+static void *
+reject_close_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        int fd;
+
+        pthread_mutex_lock(&g_reject_close_mutex);
+        while (g_reject_close_len == 0) {
+            pthread_cond_wait(&g_reject_close_cond, &g_reject_close_mutex);
+        }
+        fd = g_reject_close_fds[g_reject_close_head];
+        g_reject_close_head = (g_reject_close_head + 1) % REJECT_CLOSE_QUEUE;
+        g_reject_close_len--;
+        pthread_mutex_unlock(&g_reject_close_mutex);
+
+        (void)drain_unread_input(fd, MAX_REQUEST,
+                                 ERROR_DRAIN_QUIET_MS, ERROR_DRAIN_TOTAL_MS);
+        close(fd);
+    }
+    return NULL;
+}
+
+static void
+start_reject_close_worker(void) {
+    pthread_t tid;
+    pthread_attr_t attr;
+
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, reject_close_worker, NULL) == 0) {
+        g_reject_close_worker_ready = 1;
+    }
+    pthread_attr_destroy(&attr);
+}
+
+/* Transfer ownership of `fd` to the cleanup worker. Returns 0 when no
+ * bounded handoff slot is available, in which case the caller still owns
+ * and must close the descriptor. */
+static int
+queue_rejected_close(int fd) {
+    int queued = 0;
+
+    if (!g_reject_close_worker_ready) return 0;
+    pthread_mutex_lock(&g_reject_close_mutex);
+    if (g_reject_close_len < REJECT_CLOSE_QUEUE) {
+        size_t tail = (g_reject_close_head + g_reject_close_len) % REJECT_CLOSE_QUEUE;
+        g_reject_close_fds[tail] = fd;
+        g_reject_close_len++;
+        queued = 1;
+        pthread_cond_signal(&g_reject_close_cond);
+    }
+    pthread_mutex_unlock(&g_reject_close_mutex);
+    return queued;
+}
+
+/* Complete an accept-loop rejection whose request bytes were never read.
+ * The response and its FIN are produced synchronously, preserving the
+ * immediate-rejection property; only the bounded input discard and final
+ * close are deferred so the accept loop remains available. */
+static void
+finish_accept_rejection(int fd) {
+    shutdown(fd, SHUT_WR);
+    if (!queue_rejected_close(fd)) close(fd);
 }
 
 static void
@@ -1726,6 +1805,8 @@ main(int argc, char **argv) {
            MAX_CONCURRENT, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_S);
     fflush(stdout);
 
+    start_reject_close_worker();
+
     pfds[0].fd = listen_fd;
     pfds[0].events = POLLIN;
     pfds[0].revents = 0;
@@ -1770,7 +1851,7 @@ main(int argc, char **argv) {
                 strlen(body), RATE_LIMIT_WINDOW_S);
             if (hn > 0) write_all(cfd, header, (size_t)hn);
             write_all(cfd, body, strlen(body));
-            close(cfd);
+            finish_accept_rejection(cfd);
             {
                 time_t now = time(NULL);
                 char ts[32];
@@ -1796,7 +1877,7 @@ main(int argc, char **argv) {
                 strlen(body));
             if (hn > 0) write_all(cfd, header, (size_t)hn);
             write_all(cfd, body, strlen(body));
-            close(cfd);
+            finish_accept_rejection(cfd);
             __atomic_fetch_sub(&g_active_conns, 1, __ATOMIC_SEQ_CST);
             continue;
         }

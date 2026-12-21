@@ -484,6 +484,176 @@ else:
 RAW_HOST_PY
 }
 
+# Exercise the two rejections emitted by the accept loop before a connection
+# thread exists. Each scenario starts a fresh server so the fixed-window rate
+# state and the externally created concurrency occupancy are independent of
+# the order or count of the endpoint checks above. The client sends a maximum
+# size request and delays its half-close: the rejection must remain complete
+# and the connection must not reset merely because the accept loop never
+# parsed that input.
+raw_accept_rejection() {
+  python3 - "$SERVER" "$WEBROOT" "$1" <<'RAW_ACCEPT_REJECTION_PY'
+import os
+import socket
+import subprocess
+import sys
+import time
+
+binary = sys.argv[1]
+webroot = sys.argv[2]
+mode = sys.argv[3]
+if mode == 'rate':
+    expected_status = 429
+    expected_body = b'{"error":"rate limit exceeded, slow down"}'
+elif mode == 'capacity':
+    expected_status = 503
+    expected_body = b'{"error":"server busy, try again shortly"}'
+else:
+    raise SystemExit('unknown raw_accept_rejection mode')
+
+
+def unused_port():
+    s = socket.socket()
+    try:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+def wait_ready(proc, port):
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError('server exited during startup')
+        try:
+            c = socket.create_connection(('127.0.0.1', port), timeout=0.2)
+            c.close()
+            return
+        except OSError:
+            time.sleep(0.02)
+    raise RuntimeError('server did not become ready')
+
+
+def consume_rate_window(port):
+    # wait_ready is connection one in the fixed window; these complete health
+    # requests are connections two through three hundred.
+    health = (b'GET /api/v1/health HTTP/1.1\r\n'
+              b'Host: 127.0.0.1\r\n'
+              b'Connection: close\r\n\r\n')
+    for _ in range(299):
+        s = socket.create_connection(('127.0.0.1', port), timeout=2)
+        s.settimeout(2)
+        s.sendall(health)
+        while s.recv(65536):
+            pass
+        s.close()
+
+
+def open_capacity_fillers(port):
+    # MAX_CONCURRENT is fixed at 64 by the server build. Each socket holds an
+    # incomplete header block open, so the connection thread remains occupied
+    # without any dependence on a response from the server. The fixed short
+    # grace only allows the externally created burst to be accepted; the test
+    # never infers occupancy from a rejection response.
+    fillers = []
+    for _ in range(64):
+        s = socket.create_connection(('127.0.0.1', port), timeout=2)
+        s.sendall(b'POST /api/v1/scan/url HTTP/1.1\r\n'
+                  b'Host: 127.0.0.1\r\n'
+                  b'X-Fill: ')
+        fillers.append(s)
+    time.sleep(0.25)
+    return fillers
+
+
+def rejection_exchange(port):
+    body = b'x' * 65536
+    wire = (b'POST /api/v1/scan/url HTTP/1.1\r\n'
+            b'Host: 127.0.0.1\r\n'
+            b'Content-Length: 65536\r\n\r\n' + body)
+    s = socket.create_connection(('127.0.0.1', port), timeout=3)
+    s.settimeout(3)
+    errors = []
+    out = b''
+    try:
+        try:
+            s.sendall(wire)
+        except OSError as exc:
+            errors.append('send:' + type(exc).__name__)
+        time.sleep(0.1)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError as exc:
+            errors.append('shutdown:' + type(exc).__name__)
+        while True:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                errors.append('recv:timeout')
+                break
+            except OSError as exc:
+                errors.append('recv:' + type(exc).__name__)
+                break
+            if not chunk:
+                break
+            out += chunk
+    finally:
+        s.close()
+    return out, errors
+
+
+def complete_expected_response(data):
+    if b'\r\n\r\n' not in data:
+        return False
+    head, response_body = data.split(b'\r\n\r\n', 1)
+    lines = head.split(b'\r\n')
+    try:
+        status = int(lines[0].split(b' ', 2)[1])
+    except (IndexError, ValueError):
+        return False
+    length = None
+    for line in lines[1:]:
+        if line.lower().startswith(b'content-length:'):
+            try:
+                length = int(line.split(b':', 1)[1].strip())
+            except ValueError:
+                pass
+    return (status == expected_status and length == len(expected_body) and
+            response_body == expected_body)
+
+
+port = unused_port()
+log = open(os.devnull, 'wb')
+proc = subprocess.Popen([binary, '--host', '127.0.0.1', '--port', str(port),
+                         '--webroot', webroot], stdout=log, stderr=log)
+fillers = []
+try:
+    wait_ready(proc, port)
+    if mode == 'rate':
+        consume_rate_window(port)
+    else:
+        fillers = open_capacity_fillers(port)
+    response, errors = rejection_exchange(port)
+    if not errors and complete_expected_response(response):
+        sys.stdout.write(str(expected_status) + ' ' + expected_body.decode('ascii'))
+    else:
+        sys.stdout.write('000 transport=' + ','.join(errors or ['none']) +
+                         ' bytes=' + str(len(response)))
+finally:
+    for s in fillers:
+        s.close()
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    log.close()
+RAW_ACCEPT_REJECTION_PY
+}
+
 check "health ok"        "$(curl -s $B/api/v1/health)" '"status":"ok"'
 check "version present"  "$(curl -s $B/api/v1/version)" '"version"'
 check "url spoof ISOLATE" \
@@ -653,6 +823,10 @@ check "chunked body at exact cap accepted" \
   "$(raw_post te-cap-boundary)" '200 {"kind":"url"'
 check "chunked body one byte over cap rejected" \
   "$(raw_post te-cap-over)" '413 {"error":"request body exceeds limit"}'
+check "rate-limit rejection survives unread input" \
+  "$(raw_accept_rejection rate)" '429 {"error":"rate limit exceeded, slow down"}'
+check "capacity rejection survives unread input" \
+  "$(raw_accept_rejection capacity)" '503 {"error":"server busy, try again shortly"}'
 
 sigterm_flag="$(mktemp)"
 ( sleep 5; if kill -0 "$SRV" 2>/dev/null; then echo timeout >"$sigterm_flag"; kill -KILL "$SRV" 2>/dev/null; fi ) &
