@@ -36,8 +36,8 @@ immediate
 response with no thread spawned, so a connection burst cannot exhaust
 memory or file descriptors.
 .PP
-Each source IP is further limited to 300 requests per 60 seconds. A source
-exceeding this receives
+Each source IP is further limited to 300 counted connections per 60 seconds
+(normally one request each). A source exceeding this receives
 .B 429
 with a
 .B Retry-After
@@ -123,6 +123,171 @@ Body:
 Combine name-based masquerade detection with a leaked-secret content scan.
 Nothing is written to disk server-side.
 .RE
+.SH ERROR RESPONSES
+This section records the implementation's current wire behavior. Error bodies
+are compact JSON objects with no whitespace. For
+.BR HEAD ,
+the status and
+.B Content-Length
+are the same but the body itself is suppressed. Every response closes the
+connection.
+.TP
+.B "400 Bad Request"
+One of these conditions applies:
+.RS
+.IP \(bu 2
+EOF after one or more request bytes but before the header-block terminator:
+\fB{"error":"incomplete request headers"}\fP.
+.IP \(bu 2
+EOF before the declared body bytes in a request where
+.B Content-Length
+is the operative framing, or before the terminal chunk/trailer sequence of a
+chunked body:
+\fB{"error":"incomplete request body"}\fP.
+.IP \(bu 2
+Malformed request line (not exactly method/target/version, invalid method or
+target octets, or a malformed HTTP-version token):
+\fB{"error":"malformed request line"}\fP.
+.IP \(bu 2
+Malformed header-field grammar, including a missing colon, whitespace before
+the colon, obsolete folding or another leading-whitespace line, an invalid
+field-name character, or a disallowed control octet. Malformed chunked-trailer
+fields use the same response:
+\fB{"error":"malformed header field"}\fP.
+.IP \(bu 2
+.B Host
+is absent on HTTP/1.1 or a later HTTP/1.x minor version, or any HTTP/1.x
+request carries duplicate or syntactically invalid
+.B Host
+fields. HTTP/1.0 may omit
+.BR Host :
+\fB{"error":"missing or invalid Host"}\fP.
+.IP \(bu 2
+When
+.B Content-Length
+is the operative framing (no supported single \fBchunked\fP
+.B Transfer-Encoding
+overrides it), an empty or non-decimal value or a duplicated field (even with
+identical values) is rejected:
+\fB{"error":"invalid Content-Length"}\fP.
+.IP \(bu 2
+Malformed or impossible
+.B Transfer-Encoding
+framing: a malformed coding list, chunked parameters, repeated or non-final
+\fBchunked\fP, no final \fBchunked\fP, any
+.B Transfer-Encoding
+in HTTP/1.0, malformed chunk-size/chunk-data framing, a chunk-size or trailer
+line over 1,023 bytes, or cumulative non-empty trailer lines over 8,192 bytes
+including their CRLF:
+\fB{"error":"invalid Transfer-Encoding"}\fP.
+.IP \(bu 2
+The /api/v1/scan/url body has no extractable string field named \fBurl\fP:
+\fB{"error":"missing or invalid 'url' field"}\fP.
+.IP \(bu 2
+The /api/v1/scan/text or /api/v1/scan/secrets body has no extractable string
+field named \fBtext\fP:
+\fB{"error":"missing or invalid 'text' field"}\fP.
+.IP \(bu 2
+The /api/v1/scan/file body has no extractable string field named
+\fBfilename\fP. The current message says \fBmissing\fP even when the field is
+present but malformed: \fB{"error":"missing 'filename' field"}\fP.
+.IP \(bu 2
+The /api/v1/scan/file body has an extractable \fBfilename\fP but no
+extractable string field named \fBcontent\fP. The current message says
+\fBmissing\fP even when the field is present but malformed:
+\fB{"error":"missing 'content' field"}\fP.
+.RE
+.TP
+.B "404 Not Found"
+One of these conditions applies:
+.RS
+.IP \(bu 2
+A GET/HEAD target is not one of the two GET API routes or the fixed static
+routes: \fB{"error":"no such resource"}\fP.
+.IP \(bu 2
+A POST target is not one of the four scan endpoints:
+\fB{"error":"no such endpoint"}\fP.
+.IP \(bu 2
+A fixed static-route asset is absent (\fBopen\fP fails with \fBENOENT\fP):
+\fB{"error":"asset not found (is --webroot correct?)"}\fP.
+.IP \(bu 2
+A fixed static-route asset cannot be represented as a regular file at most
+4 MiB long (\fBfstat\fP fails, it is not regular, or it is over the cap):
+\fB{"error":"asset unavailable"}\fP.
+.RE
+.TP
+.B "405 Method Not Allowed"
+The method is a valid token of at most 7 octets but is not exactly GET, HEAD,
+or POST (method matching is case-sensitive):
+\fB{"error":"only GET, HEAD and POST are supported"}\fP.
+.TP
+.B "413 Payload Too Large"
+A valid operative
+.B Content-Length
+is over 65,536 bytes (a supported single \fBchunked\fP
+.B Transfer-Encoding
+overrides it), or the cumulative decoded chunked body exceeds 65,536 bytes.
+Exactly 65,536 bytes is accepted:
+\fB{"error":"request body exceeds limit"}\fP.
+.TP
+.B "414 URI Too Long"
+The request-target token is 1,024 octets or longer, including any query
+string. The maximum accepted length is 1,023 octets:
+\fB{"error":"request target exceeds limit"}\fP.
+.TP
+.B "429 Too Many Requests"
+A new connection arrives after 300 connections from the same source IP have
+already been counted in the current fixed 60-second rate-limit window. The
+response includes \fBRetry-After: 60\fP:
+\fB{"error":"rate limit exceeded, slow down"}\fP.
+.TP
+.B "431 Request Header Fields Too Large"
+The request line plus header fields through the terminating CRLFCRLF exceed
+8,192 bytes. Exactly 8,192 bytes is accepted; an unterminated stream is
+rejected as soon as it crosses the cap:
+\fB{"error":"request headers exceed limit"}\fP.
+.TP
+.B "500 Internal Server Error"
+One of these static-asset failures applies:
+.RS
+.IP \(bu 2
+Opening the asset fails for a reason other than \fBENOENT\fP (for example,
+permission denial): \fB{"error":"asset unreadable"}\fP.
+.IP \(bu 2
+Memory for the asset contents cannot be allocated:
+\fB{"error":"oom"}\fP.
+.IP \(bu 2
+Reading the asset fails or returns fewer bytes than its measured size:
+\fB{"error":"read"}\fP.
+.RE
+.TP
+.B "501 Not Implemented"
+Either a syntactically well-formed multi-coding
+.B Transfer-Encoding
+sequence ends in \fBchunked\fP but also contains an unsupported coding such as
+\fBgzip\fP (only a single \fBchunked\fP coding is implemented), or the
+syntactically valid method token is 8 octets or longer. The respective bodies
+are \fB{"error":"unsupported Transfer-Encoding"}\fP and
+\fB{"error":"method not implemented"}\fP.
+.TP
+.B "503 Service Unavailable"
+64 connections are already active when another connection is accepted. The
+response includes \fBRetry-After: 1\fP:
+\fB{"error":"server busy, try again shortly"}\fP.
+.TP
+.B "505 HTTP Version Not Supported"
+The HTTP-version token is syntactically valid but names a major version other
+than 1 (for example HTTP/2.0). Malformed version tokens instead receive the
+malformed-request-line 400 above:
+\fB{"error":"unsupported HTTP version"}\fP.
+.PP
+There is no
+.B "408 Request Timeout"
+response in the current implementation. A zero-byte EOF is treated as no
+request, and a socket read failure while reading the request \(em including
+the 10-second receive timeout \(em closes the connection without a response.
+Failure to allocate the fixed per-connection request buffer is likewise
+silent.
 .SH EXIT STATUS
 The server runs until interrupted (SIGINT/SIGTERM) and then exits
 .BR 0 .
