@@ -16,7 +16,7 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
   cap and zero-length assets remain complete, one byte over cap remains an
   explicit complete error, fatal or short asset reads are never served as
   complete bodies, and failure responses close orderly even when pipelined
-  bytes follow. +2 server unit cases, +8 server integration cases, and a
+  bytes follow. +3 server unit cases, +8 server integration cases, and a
   repeatable measurement probe under `tests/staticcap_probe.py`.
 - **`hlse-server` successful responses now close cleanly when trailing or
   pipelined bytes follow the one accepted request.** One-request-per-connection

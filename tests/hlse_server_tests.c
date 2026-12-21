@@ -3193,6 +3193,87 @@ static void t_static_fatal_read_error_is_not_served(void) {
     else FAIL("fatal asset read was not reported as a complete 500 or the fd leaked");
 }
 
+/* Exercise the same fault through the complete connection-close sequence,
+ * with the client write side left open and a pipelined request following the
+ * static request. Reading after the final close makes an input-reset visible
+ * as a recv error instead of the complete frame plus EOF. */
+static size_t
+serve_static_connection_with_fault(char *response, size_t cap, int *asset_closed,
+                                   int *saw_eof) {
+    static const char wire[] =
+        "GET /index.html HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n"
+        "GET /api/v1/health HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n";
+    char dir_template[] = "/tmp/hlse-static-conn-test-XXXXXX";
+    char path[512];
+    const char *old_webroot = g_webroot;
+    int sv[2] = { -1, -1 };
+    ConnCtx cx;
+    size_t len = 0;
+    int asset_fd = -1;
+
+    *asset_closed = 0;
+    *saw_eof = 0;
+    response[0] = '\0';
+    if (!mkdtemp(dir_template)) return 0;
+    if (write_static_fixture(dir_template, 64) &&
+        snprintf(path, sizeof(path), "%s/index.html", dir_template) < (int)sizeof(path) &&
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        write_all(sv[0], wire, sizeof(wire) - 1);
+        memset(&cx, 0, sizeof(cx));
+        cx.fd = sv[1];
+        memset(&g_static_read_fault, 0, sizeof(g_static_read_fault));
+        g_static_read_fault.armed = 1;
+        g_static_read_fault.fd = -1;
+        g_static_read_fault.fatal_error = 1;
+        g_webroot = dir_template;
+        handle_connection(&cx);
+        g_webroot = old_webroot;
+        g_static_read_fault.armed = 0;
+        asset_fd = g_static_read_fault.fd;
+        if (asset_fd >= 0) {
+            errno = 0;
+            *asset_closed = (fcntl(asset_fd, F_GETFD) < 0 && errno == EBADF);
+        }
+        prepare_connection_close(&cx);
+        close(sv[1]);
+        sv[1] = -1;
+        while (len + 1 < cap) {
+            ssize_t n = recv(sv[0], response + len, cap - len - 1, 0);
+            if (n == 0) {
+                *saw_eof = 1;
+                break;
+            }
+            if (n < 0) break;
+            len += (size_t)n;
+        }
+        response[len] = '\0';
+    }
+    if (sv[0] >= 0) close(sv[0]);
+    if (sv[1] >= 0) close(sv[1]);
+    if (snprintf(path, sizeof(path), "%s/index.html", dir_template) < (int)sizeof(path))
+        unlink(path);
+    rmdir(dir_template);
+    return len;
+}
+
+static void t_static_read_error_connection_closes_after_complete_error(void) {
+    char response[1024];
+    int asset_closed = 0;
+    int saw_eof = 0;
+    size_t len;
+
+    TEST("static asset: read-error 500 closes without reset after pipelined bytes");
+    len = serve_static_connection_with_fault(response, sizeof(response),
+                                             &asset_closed, &saw_eof);
+    if (len && asset_closed && saw_eof &&
+        static_response_frame_is_complete(response, len, 500)) PASS();
+    else FAIL("read-error response did not survive connection close completely");
+}
+
 static void t_static_short_read_is_not_served_as_full_asset(void) {
     char response[1024];
     int asset_closed = 0;
@@ -3333,6 +3414,7 @@ int main(void) {
     t_drain_open_writer_is_time_bounded();
     t_drain_continuous_input_hits_total_deadline();
     t_static_fatal_read_error_is_not_served();
+    t_static_read_error_connection_closes_after_complete_error();
     t_static_short_read_is_not_served_as_full_asset();
     t_prepare_close_consumes_unread_input();
     t_rate_fresh_ip_allowed();
