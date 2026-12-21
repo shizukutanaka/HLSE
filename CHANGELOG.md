@@ -5,6 +5,22 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` now separates malformed transfer-coding parameters from
+  unsupported transfer codings.** The `Transfer-Encoding` parser stopped at
+  the first semicolon in a coding, so missing parameter names/values,
+  unquoted whitespace, unterminated quoted strings, and doubled separators
+  were all misclassified as the 501 unsupported-coding family whenever the
+  outer sequence was otherwise well-framed. The same parser also split the
+  comma-separated coding list inside quoted parameter values, so a valid
+  form such as `x-coding; q="a,b", chunked` was misclassified as malformed.
+  Coding-list splitting is now quoted-string-aware, transfer parameters use
+  their RFC token/BWS/quoted-string grammar, and the token/quoted-string
+  parser is shared with chunk extensions. A syntactically valid parameterized
+  non-chunked coding remains an explicit 501 because the coding itself is
+  unimplemented; malformed parameter syntax remains an explicit 400, as do
+  chunked parameters and impossible framing. No additional transfer coding
+  is decoded. +1 server unit case covering 19 parameterized forms, +7 server
+  integration wire cases, and synchronized API/man-page error references.
 - **`hlse-server` no longer classifies internal static-asset access failures
   as unavailable assets.** A failed `fstat(2)` and an overlong `--webroot`
   whose fixed asset path was silently truncated both converged on the same

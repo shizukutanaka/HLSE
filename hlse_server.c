@@ -1096,11 +1096,91 @@ validate_request_head(const char *buf, size_t header_end, RequestLine *request_l
     return scan_host(buf, header_end, request_line);
 }
 
+/* A comma inside a quoted parameter value is part of that value, not a list
+ * delimiter. This scanner only balances quotes for boundary recognition; the
+ * entry parser below remains responsible for accepting or rejecting the exact
+ * quoted-string grammar. */
+static size_t
+find_transfer_list_comma(const char *value, size_t cursor, size_t end) {
+    size_t pos;
+    int in_quote = 0;
+    int escaped = 0;
+
+    for (pos = cursor; pos < end; pos++) {
+        unsigned char c = (unsigned char)value[pos];
+        if (escaped) {
+            escaped = 0;
+            continue;
+        }
+        if (in_quote && c == '\\') {
+            escaped = 1;
+            continue;
+        }
+        if (c == '"') in_quote = !in_quote;
+        else if (!in_quote && c == ',') break;
+    }
+    return pos;
+}
+
+static int
+is_qdtext(unsigned char c) {
+    return c == '\t' || c == ' ' || c == 0x21 ||
+           (c >= 0x23 && c <= 0x5b) || (c >= 0x5d && c <= 0x7e) || c >= 0x80;
+}
+
+static int
+is_quoted_pair_char(unsigned char c) {
+    return c == '\t' || c == ' ' || (c >= 0x21 && c <= 0x7e) || c >= 0x80;
+}
+
+/* Parse one token / quoted-string value, advancing *pos past it. The value's
+ * metadata is deliberately not interpreted; this parser only establishes
+ * where the RFC grammar says the value ends and which octets may occur there.
+ * Quoted-string is the difference between HTAB being valid inside quotes and
+ * being malformed inside an unquoted token. Returns 1 on success. */
+static int
+parse_token_or_quoted_string(const char *text, size_t len, size_t *posp) {
+    size_t pos = *posp;
+
+    if (pos < len && text[pos] == '"') {
+        int closed = 0;
+
+        pos++;
+        while (pos < len) {
+            unsigned char c = (unsigned char)text[pos];
+            if (c == '"') {
+                pos++;
+                closed = 1;
+                break;
+            }
+            if (c == '\\') {
+                pos++;
+                if (pos >= len || !is_quoted_pair_char((unsigned char)text[pos]))
+                    return 0;
+                pos++;
+                continue;
+            }
+            if (!is_qdtext(c)) return 0;
+            pos++;
+        }
+        if (!closed) return 0;
+    } else {
+        size_t start = pos;
+
+        while (pos < len && is_token_char((unsigned char)text[pos])) pos++;
+        if (pos == start) return 0;
+    }
+    *posp = pos;
+    return 1;
+}
+
 /* Parse one comma-separated transfer-coding entry. The entry has already had
  * outer optional whitespace trimmed. Parameters are not interpreted: they make
  * the chunked coding invalid, and any non-chunked coding is unsupported either
- * way. Returns 0 for a structurally recognizable coding and -1 for malformed
- * list syntax. */
+ * way. Their RFC 9110 grammar still decides whether the wire image is a
+ * syntactically well-formed unsupported coding or a malformed coding list.
+ * Returns 0 for a structurally recognizable coding and -1 for malformed list
+ * syntax. */
 static int
 parse_transfer_coding_entry(const char *entry, size_t len,
                             int *is_chunked, int *has_params) {
@@ -1113,12 +1193,22 @@ parse_transfer_coding_entry(const char *entry, size_t len,
     if (pos == 7 && strncasecmp(entry, "chunked", 7) == 0) *is_chunked = 1;
     if (pos == len) return 0;
 
-    while (pos < len && (entry[pos] == ' ' || entry[pos] == '\t')) pos++;
-    if (pos < len && entry[pos] == ';') {
+    for (;;) {
+        while (pos < len && (entry[pos] == ' ' || entry[pos] == '\t')) pos++;
+        if (pos == len || entry[pos] != ';') return -1;
         *has_params = 1;
-        return 0;
+        pos++;
+        while (pos < len && (entry[pos] == ' ' || entry[pos] == '\t')) pos++;
+        if (pos == len || !is_token_char((unsigned char)entry[pos])) return -1;
+        while (pos < len && is_token_char((unsigned char)entry[pos])) pos++;
+        while (pos < len && (entry[pos] == ' ' || entry[pos] == '\t')) pos++;
+        if (pos == len || entry[pos] != '=') return -1;
+        pos++;
+        while (pos < len && (entry[pos] == ' ' || entry[pos] == '\t')) pos++;
+        if (!parse_token_or_quoted_string(entry, len, &pos)) return -1;
+        while (pos < len && (entry[pos] == ' ' || entry[pos] == '\t')) pos++;
+        if (pos == len) return 0;
     }
-    return -1;
 }
 
 /* Find Transfer-Encoding field lines in a complete header block and combine
@@ -1168,7 +1258,7 @@ scan_transfer_encoding(const char *buf, size_t header_end) {
                 int is_chunked = 0;
                 int has_params = 0;
 
-                while (comma < end && value[comma] != ',') comma++;
+                comma = find_transfer_list_comma(value, cursor, end);
                 seg_first = cursor;
                 seg_end = comma;
                 while (seg_first < seg_end && (value[seg_first] == ' ' || value[seg_first] == '\t')) seg_first++;
@@ -1298,58 +1388,6 @@ hex_digit_value(unsigned char c) {
     return -1;
 }
 
-static int
-is_qdtext(unsigned char c) {
-    return c == '\t' || c == ' ' || c == 0x21 ||
-           (c >= 0x23 && c <= 0x5b) || (c >= 0x5d && c <= 0x7e) || c >= 0x80;
-}
-
-static int
-is_quoted_pair_char(unsigned char c) {
-    return c == '\t' || c == ' ' || (c >= 0x21 && c <= 0x7e) || c >= 0x80;
-}
-
-/* Parse one chunk extension value, token or quoted-string, advancing *pos
- * past it. The value's metadata is deliberately not interpreted; this parser
- * only establishes where the RFC grammar says the value ends and which octets
- * may occur there. Quoted-string is the difference between HTAB being valid
- * inside quotes and being malformed inside an unquoted token. */
-static int
-parse_chunk_ext_value(const char *line, size_t len, size_t *posp) {
-    size_t pos = *posp;
-
-    if (pos < len && line[pos] == '"') {
-        int closed = 0;
-
-        pos++;
-        while (pos < len) {
-            unsigned char c = (unsigned char)line[pos];
-            if (c == '"') {
-                pos++;
-                closed = 1;
-                break;
-            }
-            if (c == '\\') {
-                pos++;
-                if (pos >= len || !is_quoted_pair_char((unsigned char)line[pos]))
-                    return 0;
-                pos++;
-                continue;
-            }
-            if (!is_qdtext(c)) return 0;
-            pos++;
-        }
-        if (!closed) return 0;
-    } else {
-        size_t start = pos;
-
-        while (pos < len && is_token_char((unsigned char)line[pos])) pos++;
-        if (pos == start) return 0;
-    }
-    *posp = pos;
-    return 1;
-}
-
 /* Validate chunk-ext's RFC 9112 grammar while still ignoring the extensions
  * themselves, as HTTP requires for unrecognized per-chunk metadata:
  * *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ).
@@ -1380,7 +1418,7 @@ validate_chunk_ext(const char *line, size_t len, size_t pos) {
             if (after_ws < len && line[after_ws] == '=') {
                 pos = after_ws + 1;
                 while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
-                if (!parse_chunk_ext_value(line, len, &pos)) return 0;
+                if (!parse_token_or_quoted_string(line, len, &pos)) return 0;
             }
         }
     }
