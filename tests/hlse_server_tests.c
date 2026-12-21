@@ -14,8 +14,11 @@
 #include <string.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 
 /* The segmentation property tests below need deterministic control over how
@@ -45,6 +48,38 @@ typedef struct {
 
 static ScriptedRead g_scripted_read;
 
+/* Static-asset failure tests need deterministic control over the one file
+ * read inside serve_static(). The fault is armed only around that direct call;
+ * the open interposer merely records which descriptor the server received so
+ * the read interposer can distinguish the asset from the response socketpair. */
+typedef struct {
+    int armed;
+    int fd;
+    int fatal_error;
+    int eof_after_short;
+    size_t short_len;
+    size_t reads;
+} StaticReadFault;
+
+static StaticReadFault g_static_read_fault;
+
+int
+open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    int fd;
+
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    fd = (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
+    if (g_static_read_fault.armed && fd >= 0 && g_static_read_fault.fd < 0)
+        g_static_read_fault.fd = fd;
+    return fd;
+}
+
 #define SCRIPT_READ_CHUNK 512
 
 ssize_t
@@ -55,6 +90,20 @@ read(int fd, void *buf, size_t count) {
     size_t target;
     ssize_t n;
 
+    if (g_static_read_fault.armed && fd == g_static_read_fault.fd) {
+        g_static_read_fault.reads++;
+        if (g_static_read_fault.fatal_error) {
+            errno = EIO;
+            return -1;
+        }
+        if (g_static_read_fault.eof_after_short) {
+            if (g_static_read_fault.reads > 1) return 0;
+            if (g_static_read_fault.short_len > count)
+                g_static_read_fault.short_len = count;
+            memset(buf, 'A', g_static_read_fault.short_len);
+            return (ssize_t)g_static_read_fault.short_len;
+        }
+    }
     if (!sr->active || fd != sr->fd)
         return syscall(SYS_read, fd, buf, count);
     if (count == 0) return 0;
@@ -3035,6 +3084,127 @@ static void t_drain_continuous_input_hits_total_deadline(void) {
     else FAIL("continuous input was not bounded by the total drain deadline");
 }
 
+static int
+write_static_fixture(const char *dir, size_t len) {
+    char path[512];
+    int fd;
+    size_t off = 0;
+
+    if (snprintf(path, sizeof(path), "%s/index.html", dir) >= (int)sizeof(path))
+        return 0;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    while (off < len) {
+        ssize_t n = write(fd, "abcdefghijklmnopqrstuvwxyz0123456789", len - off > 36 ? 36 : len - off);
+        if (n <= 0) {
+            close(fd);
+            return 0;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) != 0) return 0;
+    return 1;
+}
+
+static int
+static_response_frame_is_complete(const char *response, size_t len, int expected_status) {
+    const char *head_end;
+    const char *cl;
+    long declared;
+    char *endptr;
+    size_t header_len;
+
+    if (len < 12 || memcmp(response, "HTTP/1.1 ", 9) != 0) return 0;
+    if (atoi(response + 9) != expected_status) return 0;
+    head_end = strstr(response, "\r\n\r\n");
+    if (!head_end) return 0;
+    cl = strstr(response, "\r\nContent-Length: ");
+    if (!cl || cl > head_end) return 0;
+    errno = 0;
+    declared = strtol(cl + 18, &endptr, 10);
+    if (errno != 0 || endptr == cl + 18 || declared < 0) return 0;
+    header_len = (size_t)(head_end + 4 - response);
+    return len >= header_len && len - header_len == (size_t)declared;
+}
+
+/* Run serve_static() synchronously against a tiny fixture while the read
+ * interposer applies one externally controlled filesystem fault. Return the
+ * captured wire length and report whether the asset descriptor is closed after
+ * serve_static() returns. */
+static size_t
+serve_static_with_fault(int fatal_error, int eof_after_short, size_t short_len,
+                        char *response, size_t cap, int *asset_closed) {
+    char dir_template[] = "/tmp/hlse-static-test-XXXXXX";
+    char path[512];
+    const char *old_webroot = g_webroot;
+    int sv[2] = { -1, -1 };
+    ConnCtx cx;
+    size_t len = 0;
+    int ok = 0;
+    int asset_fd = -1;
+
+    *asset_closed = 0;
+    response[0] = '\0';
+    if (!mkdtemp(dir_template)) return 0;
+    if (write_static_fixture(dir_template, 64) &&
+        snprintf(path, sizeof(path), "%s/index.html", dir_template) < (int)sizeof(path) &&
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        memset(&cx, 0, sizeof(cx));
+        cx.fd = sv[1];
+        memset(&g_static_read_fault, 0, sizeof(g_static_read_fault));
+        g_static_read_fault.armed = 1;
+        g_static_read_fault.fd = -1;
+        g_static_read_fault.fatal_error = fatal_error;
+        g_static_read_fault.eof_after_short = eof_after_short;
+        g_static_read_fault.short_len = short_len;
+        g_webroot = dir_template;
+        ok = serve_static(&cx, "/index.html");
+        g_webroot = old_webroot;
+        g_static_read_fault.armed = 0;
+        asset_fd = g_static_read_fault.fd;
+        if (asset_fd >= 0) {
+            errno = 0;
+            *asset_closed = (fcntl(asset_fd, F_GETFD) < 0 && errno == EBADF);
+        }
+        while (len + 1 < cap) {
+            ssize_t n = recv(sv[0], response + len, cap - len - 1, MSG_DONTWAIT);
+            if (n <= 0) break;
+            len += (size_t)n;
+        }
+        response[len] = '\0';
+    }
+    if (sv[0] >= 0) close(sv[0]);
+    if (sv[1] >= 0) close(sv[1]);
+    if (snprintf(path, sizeof(path), "%s/index.html", dir_template) < (int)sizeof(path))
+        unlink(path);
+    rmdir(dir_template);
+    return ok ? len : 0;
+}
+
+static void t_static_fatal_read_error_is_not_served(void) {
+    char response[1024];
+    int asset_closed = 0;
+    size_t len;
+
+    TEST("static asset: fatal read error becomes a complete 500 and closes fd");
+    len = serve_static_with_fault(1, 0, 0, response, sizeof(response), &asset_closed);
+    if (len && asset_closed &&
+        static_response_frame_is_complete(response, len, 500)) PASS();
+    else FAIL("fatal asset read was not reported as a complete 500 or the fd leaked");
+}
+
+static void t_static_short_read_is_not_served_as_full_asset(void) {
+    char response[1024];
+    int asset_closed = 0;
+    size_t len;
+
+    TEST("static asset: short read then EOF is not served as the full asset");
+    len = serve_static_with_fault(0, 1, 7, response, sizeof(response), &asset_closed);
+    if (len && asset_closed &&
+        static_response_frame_is_complete(response, len, 500)) PASS();
+    else FAIL("short asset read was not reported as a complete 500 or the fd leaked");
+}
+
 static void t_prepare_close_consumes_unread_input(void) {
     static const char input[] = "trailing";
     int sv[2];
@@ -3162,6 +3332,8 @@ int main(void) {
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();
     t_drain_continuous_input_hits_total_deadline();
+    t_static_fatal_read_error_is_not_served();
+    t_static_short_read_is_not_served_as_full_asset();
     t_prepare_close_consumes_unread_input();
     t_rate_fresh_ip_allowed();
     t_rate_burst_within_limit();
