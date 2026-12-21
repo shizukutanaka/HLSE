@@ -2980,6 +2980,61 @@ static void t_drain_open_writer_is_time_bounded(void) {
     else FAIL("an idle open writer was not bounded by the drain deadline");
 }
 
+typedef struct {
+    int fd;
+    volatile int stop;
+    volatile int failed;
+} DribbleWriter;
+
+/* Keep activity arriving inside the quiet window. The drain's total deadline
+ * is what prevents this shape from occupying a cleanup worker forever. */
+static void *
+dribble_writer_main(void *arg) {
+    DribbleWriter *writer = (DribbleWriter *)arg;
+    struct timespec pause_time;
+
+    pause_time.tv_sec = 0;
+    pause_time.tv_nsec = 1000000L;
+    while (!__atomic_load_n(&writer->stop, __ATOMIC_SEQ_CST)) {
+        ssize_t n = write(writer->fd, "x", 1);
+        if (n < 0 && errno != EINTR) {
+            writer->failed = 1;
+            break;
+        }
+        nanosleep(&pause_time, NULL);
+    }
+    return NULL;
+}
+
+static void t_drain_continuous_input_hits_total_deadline(void) {
+    int sv[2];
+    int have_thread = 0;
+    pthread_t tid;
+    DribbleWriter writer;
+    size_t drained = 999;
+    long long started;
+    long long elapsed = 999;
+
+    TEST("close drain: continuous input still hits total deadline");
+    memset(&writer, 0, sizeof(writer));
+    started = monotonic_ms();
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        writer.fd = sv[0];
+        if (pthread_create(&tid, NULL, dribble_writer_main, &writer) == 0) {
+            have_thread = 1;
+            drained = drain_unread_input(sv[1], 4096, 5, 30);
+            elapsed = monotonic_ms() - started;
+            __atomic_store_n(&writer.stop, 1, __ATOMIC_SEQ_CST);
+            pthread_join(tid, NULL);
+        }
+        close(sv[0]);
+        close(sv[1]);
+    }
+    if (have_thread && !writer.failed &&
+        drained > 0 && elapsed >= 0 && elapsed < 500) PASS();
+    else FAIL("continuous input was not bounded by the total drain deadline");
+}
+
 static void t_prepare_close_consumes_unread_input(void) {
     static const char input[] = "trailing";
     int sv[2];
@@ -3106,6 +3161,7 @@ int main(void) {
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();
+    t_drain_continuous_input_hits_total_deadline();
     t_prepare_close_consumes_unread_input();
     t_rate_fresh_ip_allowed();
     t_rate_burst_within_limit();
