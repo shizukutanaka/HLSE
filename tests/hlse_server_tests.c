@@ -13,6 +13,96 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+
+/* The segmentation property tests below need deterministic control over how
+ * many bytes each read(2) into the request parser returns. Including the
+ * server translation unit makes a test-local interposer sufficient: calls in
+ * hlse_server.c resolve to this definition, while every inactive or foreign
+ * fd is forwarded to the real syscall unchanged. The scripted source is still
+ * a real socketpair; bytes are written into it on demand so a long wire image
+ * cannot deadlock against a fixed socket buffer. */
+typedef struct {
+    int active;
+    int fd;
+    int write_fd;
+    int shutdown_done;
+    const unsigned char *wire;
+    size_t len;
+    size_t pos;
+    size_t written;
+    const size_t *cuts;
+    size_t cut_count;
+    size_t next_cut;
+    int pump_failed;
+    int short_read;
+    size_t read_calls;
+    size_t max_read;
+} ScriptedRead;
+
+static ScriptedRead g_scripted_read;
+
+#define SCRIPT_READ_CHUNK 512
+
+ssize_t
+read(int fd, void *buf, size_t count) {
+    ScriptedRead *sr = &g_scripted_read;
+    size_t end;
+    size_t limit;
+    size_t target;
+    ssize_t n;
+
+    if (!sr->active || fd != sr->fd)
+        return syscall(SYS_read, fd, buf, count);
+    if (count == 0) return 0;
+
+    if (sr->pos >= sr->len) {
+        if (!sr->shutdown_done) {
+            shutdown(sr->write_fd, SHUT_WR);
+            sr->shutdown_done = 1;
+        }
+        return syscall(SYS_read, fd, buf, count);
+    }
+
+    end = sr->len;
+    while (sr->next_cut < sr->cut_count && sr->cuts[sr->next_cut] <= sr->pos)
+        sr->next_cut++;
+    if (sr->next_cut < sr->cut_count && sr->cuts[sr->next_cut] < end)
+        end = sr->cuts[sr->next_cut];
+
+    limit = end - sr->pos;
+    if (limit > count) limit = count;
+    if (limit > SCRIPT_READ_CHUNK) limit = SCRIPT_READ_CHUNK;
+    target = sr->pos + limit;
+
+    while (sr->written < target) {
+        ssize_t nw = write(sr->write_fd, sr->wire + sr->written,
+                           target - sr->written);
+        if (nw <= 0) {
+            if (nw < 0 && errno == EINTR) continue;
+            sr->pump_failed = 1;
+            errno = EIO;
+            return -1;
+        }
+        sr->written += (size_t)nw;
+    }
+    if (sr->written == sr->len && !sr->shutdown_done) {
+        shutdown(sr->write_fd, SHUT_WR);
+        sr->shutdown_done = 1;
+    }
+
+    n = syscall(SYS_read, fd, buf, limit);
+    if (n > 0) {
+        sr->pos += (size_t)n;
+        sr->read_calls++;
+        if ((size_t)n > sr->max_read) sr->max_read = (size_t)n;
+        if ((size_t)n < limit) sr->short_read = 1;
+    }
+    return n;
+}
 
 #include "../hlse_server.c"
 
@@ -1436,6 +1526,711 @@ static void t_framing_chunk_wire_matrix(void) {
     }
 }
 
+/* ---------------- read segmentation property tests ----------------
+ *
+ * The matrix above fixes what each complete wire image means. These tests fix
+ * the orthogonal stream property: the meaning must not depend on how many of
+ * those bytes a single read(2) happens to return. A bulk writer provides the
+ * reference interpretation. Scripted reads then force exact segment boundaries
+ * while the bytes themselves still traverse a socketpair. Small images use an
+ * exhaustive single-cut sweep plus CRLF-boundary, byte-wise, and deterministic
+ * random multi-cut patterns. Large cap images use structural focus windows and
+ * random multi-cut patterns rather than a quadratic/exhaustive sweep. */
+typedef struct {
+    const char *name;
+    unsigned char *wire;
+    size_t len;
+    size_t header_len;
+    size_t focus[4];
+    size_t focus_count;
+    int expected_rc;       /* negative REQ_* value, or 1 for any positive */
+    size_t expected_len;   /* logical positive length when expected_rc is 1 */
+} SegCase;
+
+typedef struct {
+    int write_fd;
+    const unsigned char *wire;
+    size_t len;
+} BulkWriterArgs;
+
+static void *
+bulk_writer_thread(void *argp) {
+    BulkWriterArgs *arg = (BulkWriterArgs *)argp;
+    size_t off = 0;
+
+    while (off < arg->len) {
+        ssize_t n = write(arg->write_fd, arg->wire + off, arg->len - off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)n;
+    }
+    shutdown(arg->write_fd, SHUT_WR);
+    return NULL;
+}
+
+/* Reference read: the whole finite wire image is offered by one writer as
+ * coalesced as the stream socket allows. The read end is closed before joining
+ * so an early rejection cannot leave the writer blocked on unread body bytes. */
+static int
+read_bulk_wire_request(const unsigned char *wire, size_t wire_len,
+                       char *buf, size_t cap, RequestLine *request_line) {
+    int sv[2];
+    pthread_t writer;
+    BulkWriterArgs args;
+    int rc;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -999;
+    args.write_fd = sv[0];
+    args.wire = wire;
+    args.len = wire_len;
+    g_scripted_read.active = 0;
+    if (pthread_create(&writer, NULL, bulk_writer_thread, &args) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return -999;
+    }
+    rc = read_request(sv[1], buf, cap, request_line);
+    close(sv[1]);
+    pthread_join(writer, NULL);
+    close(sv[0]);
+    return rc;
+}
+
+/* Run one forced segmentation. `cuts` are absolute byte positions at which a
+ * read must end. Positions are sorted, unique, and inside (0, len); the
+ * interposer keeps those boundaries exactly and adds at most 512-byte read
+ * chunks inside very long segments so the demand-driven writer cannot block. */
+static int
+read_segmented_wire_request(const unsigned char *wire, size_t wire_len,
+                            const size_t *cuts, size_t cut_count,
+                            char *buf, size_t cap,
+                            RequestLine *request_line, int *pump_failed,
+                            size_t *read_calls, size_t *max_read) {
+    int sv[2];
+    int rc;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -999;
+    memset(&g_scripted_read, 0, sizeof(g_scripted_read));
+    g_scripted_read.active = 1;
+    g_scripted_read.fd = sv[1];
+    g_scripted_read.write_fd = sv[0];
+    g_scripted_read.wire = wire;
+    g_scripted_read.len = wire_len;
+    g_scripted_read.cuts = cuts;
+    g_scripted_read.cut_count = cut_count;
+    rc = read_request(sv[1], buf, cap, request_line);
+    *pump_failed = g_scripted_read.pump_failed || g_scripted_read.short_read;
+    *read_calls = g_scripted_read.read_calls;
+    *max_read = g_scripted_read.max_read;
+    g_scripted_read.active = 0;
+    close(sv[0]);
+    close(sv[1]);
+    return rc;
+}
+
+static size_t
+seg_find_header_end(const unsigned char *wire, size_t len) {
+    size_t i;
+
+    for (i = 0; i + 3 < len; i++) {
+        if (wire[i] == '\r' && wire[i + 1] == '\n' &&
+            wire[i + 2] == '\r' && wire[i + 3] == '\n')
+            return i + 4;
+    }
+    return 0;
+}
+
+static int
+seg_append_mem(unsigned char *wire, size_t cap, size_t *len,
+               const void *src, size_t n) {
+    if (*len > cap || n > cap - *len) return 0;
+    memcpy(wire + *len, src, n);
+    *len += n;
+    return 1;
+}
+
+static int
+seg_appendf(unsigned char *wire, size_t cap, size_t *len,
+            const char *fmt, ...) {
+    va_list ap;
+    int n;
+
+    if (*len >= cap) return 0;
+    va_start(ap, fmt);
+    n = vsnprintf((char *)wire + *len, cap - *len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *len) return 0;
+    *len += (size_t)n;
+    return 1;
+}
+
+static int
+seg_build_cl_wire(unsigned char *wire, size_t cap, size_t declared,
+                  size_t payload_len, size_t *out_len, size_t *header_len) {
+    size_t len = 0;
+
+    if (!seg_appendf(wire, cap, &len,
+                     "POST /api/v1/scan/url HTTP/1.1\r\n"
+                     "Host: x\r\n"
+                     "Content-Length: %zu\r\n"
+                     "\r\n", declared))
+        return 0;
+    *header_len = len;
+    while (payload_len-- > 0) {
+        if (!seg_append_mem(wire, cap, &len, "a", 1)) return 0;
+    }
+    *out_len = len;
+    return 1;
+}
+
+static int
+seg_build_unframed_wire(unsigned char *wire, size_t cap, size_t payload_len,
+                        size_t *out_len, size_t *header_len) {
+    static const char head[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n";
+    size_t len = 0;
+
+    if (!seg_append_mem(wire, cap, &len, head, sizeof(head) - 1)) return 0;
+    *header_len = len;
+    while (payload_len-- > 0) {
+        if (!seg_append_mem(wire, cap, &len, "a", 1)) return 0;
+    }
+    *out_len = len;
+    return 1;
+}
+
+static int
+seg_build_chunked_wire(unsigned char *wire, size_t cap, size_t decoded_len,
+                       size_t *out_len, size_t *header_len) {
+    static const char head[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n";
+    size_t len = 0;
+    size_t left = decoded_len;
+
+    if (!seg_append_mem(wire, cap, &len, head, sizeof(head) - 1)) return 0;
+    *header_len = len;
+    while (left > 0) {
+        size_t part = left > 4096 ? 4096 : left;
+        size_t i;
+        if (!seg_appendf(wire, cap, &len, "%zx\r\n", part)) return 0;
+        for (i = 0; i < part; i++) {
+            char c = (char)('a' + (i % 23));
+            if (!seg_append_mem(wire, cap, &len, &c, 1)) return 0;
+        }
+        if (!seg_append_mem(wire, cap, &len, "\r\n", 2)) return 0;
+        left -= part;
+    }
+    if (!seg_append_mem(wire, cap, &len, "0\r\n\r\n", 5)) return 0;
+    *out_len = len;
+    return 1;
+}
+
+static size_t
+seg_copy_static(unsigned char *dst, size_t cap, const char *src, size_t n) {
+    if (n >= cap) return 0;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+    return n;
+}
+
+#define SEG_SMALL_LIMIT 512
+#define SEG_FOCUS_RADIUS 12
+#define SEG_RANDOM_SMALL 32
+#define SEG_RANDOM_LARGE 24
+#define SEG_MAX_CUTS (MAX_REQUEST + 1)
+
+static void
+seg_add_cut(size_t *cuts, size_t *count, size_t pos, size_t len) {
+    size_t i;
+
+    if (pos == 0 || pos >= len) return;
+    for (i = 0; i < *count; i++) {
+        if (cuts[i] == pos) return;
+    }
+    cuts[(*count)++] = pos;
+}
+
+static void
+seg_sort_cuts(size_t *cuts, size_t count) {
+    size_t i;
+
+    for (i = 1; i < count; i++) {
+        size_t v = cuts[i];
+        size_t j = i;
+        while (j > 0 && cuts[j - 1] > v) {
+            cuts[j] = cuts[j - 1];
+            j--;
+        }
+        cuts[j] = v;
+    }
+}
+
+static uint32_t
+seg_rand32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static int
+seg_same_request_line(const RequestLine *a, const RequestLine *b) {
+    return strcmp(a->method, b->method) == 0 &&
+           strcmp(a->path, b->path) == 0 &&
+           a->http_minor == b->http_minor;
+}
+
+typedef struct {
+    size_t comparisons;
+    size_t mismatches;
+    size_t harness_errors;
+    const char *first_case;
+    const char *first_pattern;
+    size_t first_cut;
+    int expected;
+    int got;
+} SegStats;
+
+static void
+seg_record_mismatch(SegStats *stats, const SegCase *sc, const char *pattern,
+                    size_t first_cut, int expected, int got) {
+    if (stats->mismatches == 0) {
+        stats->first_case = sc->name;
+        stats->first_pattern = pattern;
+        stats->first_cut = first_cut;
+        stats->expected = expected;
+        stats->got = got;
+    }
+    stats->mismatches++;
+}
+
+static void
+seg_run_pattern(const SegCase *sc, const size_t *cuts, size_t cut_count,
+                const char *pattern, size_t first_cut,
+                const char *refbuf, int refrc, const RequestLine *refrl,
+                SegStats *stats) {
+    static char buf[MAX_REQUEST + 1];
+    RequestLine rl;
+    int pump_failed = 0;
+    size_t read_calls = 0;
+    size_t max_read = 0;
+    int rc;
+
+    stats->comparisons++;
+    memset(&rl, 0, sizeof(rl));
+    rc = read_segmented_wire_request(sc->wire, sc->len, cuts, cut_count,
+                                     buf, sizeof(buf), &rl, &pump_failed,
+                                     &read_calls, &max_read);
+    if (pump_failed || rc == -999) {
+        stats->harness_errors++;
+        return;
+    }
+    /* The byte-wise pattern is the extreme precondition this suite claims to
+     * test. Verify it independently rather than inferring success from the
+     * parser outcome: every positive scripted read really returned one byte. */
+    if (strcmp(pattern, "byte-wise-focus") == 0 && sc->len <= 1024 &&
+        (max_read != 1 || read_calls < 2)) {
+        stats->harness_errors++;
+        return;
+    }
+    if (rc != refrc) {
+        seg_record_mismatch(stats, sc, pattern, first_cut, refrc, rc);
+        return;
+    }
+    if (rc > 0) {
+        if (memcmp(buf, refbuf, (size_t)rc) != 0 ||
+            !seg_same_request_line(&rl, refrl)) {
+            seg_record_mismatch(stats, sc, pattern, first_cut, refrc, rc);
+        }
+    }
+}
+
+static void
+seg_run_case(const SegCase *sc, SegStats *stats) {
+    static char refbuf[MAX_REQUEST + 1];
+    static size_t cuts[SEG_MAX_CUTS];
+    RequestLine refrl;
+    size_t count;
+    size_t i;
+    int refrc;
+    uint32_t rng;
+    int random_rounds;
+    int round;
+
+    memset(&refrl, 0, sizeof(refrl));
+    refrc = read_bulk_wire_request(sc->wire, sc->len, refbuf, sizeof(refbuf), &refrl);
+    if (sc->expected_rc == 1) {
+        if (refrc != (int)sc->expected_len) {
+            stats->harness_errors++;
+            return;
+        }
+    } else if (refrc != sc->expected_rc) {
+        stats->harness_errors++;
+        return;
+    }
+
+    /* Exhaustive one-cut sweep where the image is small enough for that to be
+     * the meaningful complete split-point enumeration. */
+    if (sc->len <= SEG_SMALL_LIMIT) {
+        for (i = 1; i < sc->len; i++) {
+            cuts[0] = i;
+            seg_run_pattern(sc, cuts, 1, "single-cut", i,
+                            refbuf, refrc, &refrl, stats);
+        }
+    }
+
+    /* CRLF bytes are the grammar-bearing positions for both header termination
+     * and chunk framing. Put boundaries before, between, and after every CRLF
+     * pair in one multi-cut stream. */
+    count = 0;
+    for (i = 0; i + 1 < sc->len; i++) {
+        if (sc->wire[i] == '\r' && sc->wire[i + 1] == '\n') {
+            seg_add_cut(cuts, &count, i, sc->len);
+            seg_add_cut(cuts, &count, i + 1, sc->len);
+            seg_add_cut(cuts, &count, i + 2, sc->len);
+        }
+    }
+    seg_sort_cuts(cuts, count);
+    if (count > 0)
+        seg_run_pattern(sc, cuts, count, "crlf-boundaries", count ? cuts[0] : 0,
+                        refbuf, refrc, &refrl, stats);
+
+    /* Small images also get the extreme one-byte stream. Large images get the
+     * same one-byte resolution in windows around the framing-sensitive focus
+     * positions, not through tens of thousands of identical body bytes. */
+    count = 0;
+    if (sc->len <= 1024) {
+        for (i = 1; i < sc->len; i++) seg_add_cut(cuts, &count, i, sc->len);
+    } else {
+        for (i = 0; i < sc->focus_count; i++) {
+            size_t center = sc->focus[i];
+            size_t start = center > SEG_FOCUS_RADIUS ? center - SEG_FOCUS_RADIUS : 1;
+            size_t end = center + SEG_FOCUS_RADIUS;
+            size_t pos;
+            if (end >= sc->len) end = sc->len - 1;
+            for (pos = start; pos <= end; pos++)
+                seg_add_cut(cuts, &count, pos, sc->len);
+        }
+    }
+    seg_sort_cuts(cuts, count);
+    if (count > 0)
+        seg_run_pattern(sc, cuts, count, "byte-wise-focus", count ? cuts[0] : 0,
+                        refbuf, refrc, &refrl, stats);
+
+    /* Deterministic random multi-cut streams cover interactions between cuts
+     * that the structural patterns can miss. The seed depends only on the case
+     * name length and wire length, so the suite is reproducible. */
+    rng = 0x9e3779b9U ^ (uint32_t)sc->len ^ ((uint32_t)strlen(sc->name) << 16);
+    random_rounds = sc->len <= SEG_SMALL_LIMIT ? SEG_RANDOM_SMALL : SEG_RANDOM_LARGE;
+    for (round = 0; round < random_rounds; round++) {
+        size_t wanted = 1 + (size_t)(seg_rand32(&rng) % 8);
+        count = 0;
+        for (i = 0; i < wanted; i++) {
+            size_t pos = 1 + (size_t)(seg_rand32(&rng) % (uint32_t)(sc->len - 1));
+            seg_add_cut(cuts, &count, pos, sc->len);
+        }
+        seg_sort_cuts(cuts, count);
+        seg_run_pattern(sc, cuts, count, "random-multicut", count ? cuts[0] : 0,
+                        refbuf, refrc, &refrl, stats);
+    }
+}
+
+static void t_read_segmentation_independence(void) {
+    static unsigned char get_simple[256];
+    static unsigned char cl_exact[256];
+    static unsigned char cl_incomplete[256];
+    static unsigned char partial_header[256];
+    static unsigned char cl_extra[256];
+    static unsigned char cl_duplicate[256];
+    static unsigned char unframed_extra[256];
+    static unsigned char te_simple[256];
+    static unsigned char te_split[320];
+    static unsigned char te_bad[256];
+    static unsigned char te_incomplete[256];
+    static unsigned char te_cl[256];
+    static unsigned char te10[256];
+    static unsigned char header_exact[MAX_HEADER + 16];
+    static unsigned char header_over[MAX_HEADER + 16];
+    static unsigned char cl_cap[MAX_REQUEST + 128];
+    static unsigned char cl_cap_short[MAX_REQUEST + 128];
+    static unsigned char chunk_cap[MAX_REQUEST + 128];
+    static unsigned char chunk_over[MAX_REQUEST + 128];
+    SegCase cases[19];
+    size_t ncase = 0;
+    size_t len;
+    size_t header_len;
+    size_t i;
+    SegStats stats;
+
+    static const char get_wire[] =
+        "GET /api/v1/health HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n";
+    static const char cl_exact_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Content-Length: 28\r\n"
+        "\r\n"
+        "{\"url\":\"https://github.com\"}";
+    static const char cl_incomplete_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Content-Length: 3\r\n"
+        "\r\n"
+        "{}";
+    static const char partial_header_wire[] =
+        "GET /api/v1/health HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r";
+    static const char cl_duplicate_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Content-Length: 2\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n"
+        "{}";
+    static const char te_simple_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n";
+    static const char te_split_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "{\"url\r\n"
+        "17;ignored=yes\r\n"
+        "\":\"https://github.com\"}\r\n"
+        "000;last=yes\r\n"
+        "X-Trailer: discarded\r\n"
+        "\r\n";
+    static const char te_bad_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "ZZ\r\n"
+        "{}\r\n"
+        "0\r\n\r\n";
+    static const char te_incomplete_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url";
+    static const char te_cl_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 65537\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n";
+    static const char te10_wire[] =
+        "POST /api/v1/scan/url HTTP/1.0\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "0\r\n\r\n";
+
+#define ADD_STATIC_CASE(field, literal, case_name, expect, explen) do { \
+        len = seg_copy_static(field, sizeof(field), (literal), sizeof(literal) - 1); \
+        if (len != 0) { \
+            cases[ncase].name = (case_name); \
+            cases[ncase].wire = field; \
+            cases[ncase].len = len; \
+            cases[ncase].header_len = seg_find_header_end(field, len); \
+            cases[ncase].expected_rc = (expect); \
+            cases[ncase].expected_len = (explen); \
+            cases[ncase].focus[0] = cases[ncase].header_len; \
+            cases[ncase].focus[1] = len; \
+            cases[ncase].focus_count = 2; \
+            ncase++; \
+        } \
+    } while (0)
+
+    memset(cases, 0, sizeof(cases));
+    ADD_STATIC_CASE(get_simple, get_wire, "get-simple", 1, sizeof(get_wire) - 1);
+    ADD_STATIC_CASE(cl_exact, cl_exact_wire, "cl-exact", 1, sizeof(cl_exact_wire) - 1);
+    ADD_STATIC_CASE(cl_incomplete, cl_incomplete_wire, "cl-incomplete", REQ_INCOMPLETE_BODY, 0);
+    ADD_STATIC_CASE(partial_header, partial_header_wire, "partial-header-eof", REQ_INCOMPLETE_HEADERS, 0);
+    ADD_STATIC_CASE(cl_duplicate, cl_duplicate_wire, "cl-duplicate", REQ_BAD_CONTENT_LENGTH, 0);
+    ADD_STATIC_CASE(te_simple, te_simple_wire, "te-simple", 1, 0);
+    ADD_STATIC_CASE(te_split, te_split_wire, "te-split-trailer", 1, 0);
+    ADD_STATIC_CASE(te_bad, te_bad_wire, "te-bad-size", REQ_BAD_TRANSFER_ENCODING, 0);
+    ADD_STATIC_CASE(te_incomplete, te_incomplete_wire, "te-incomplete", REQ_INCOMPLETE_BODY, 0);
+    ADD_STATIC_CASE(te_cl, te_cl_wire, "te-cl-precedence", 1, 0);
+    ADD_STATIC_CASE(te10, te10_wire, "te-http10", REQ_BAD_TRANSFER_ENCODING, 0);
+#undef ADD_STATIC_CASE
+
+    /* The chunked positive logical length is the header plus the 28 decoded
+     * JSON bytes, not the longer encoded wire length. */
+    for (i = 0; i < ncase; i++) {
+        if (strncmp(cases[i].name, "te-", 3) == 0 && cases[i].expected_rc == 1)
+            cases[i].expected_len = cases[i].header_len + 28;
+    }
+
+    if (!seg_build_cl_wire(cl_extra, sizeof(cl_extra), 1, 28, &len, &header_len)) len = 0;
+    if (len != 0) {
+        cases[ncase].name = "cl-short-plus-extra";
+        cases[ncase].wire = cl_extra;
+        cases[ncase].len = len;
+        cases[ncase].header_len = header_len;
+        cases[ncase].expected_rc = 1;
+        cases[ncase].expected_len = header_len + 1;
+        cases[ncase].focus[0] = header_len;
+        cases[ncase].focus[1] = len;
+        cases[ncase].focus_count = 2;
+        ncase++;
+    }
+
+    if (!seg_build_unframed_wire(unframed_extra, sizeof(unframed_extra), 28, &len, &header_len)) len = 0;
+    if (len != 0) {
+        cases[ncase].name = "unframed-extra";
+        cases[ncase].wire = unframed_extra;
+        cases[ncase].len = len;
+        cases[ncase].header_len = header_len;
+        cases[ncase].expected_rc = 1;
+        cases[ncase].expected_len = header_len;
+        cases[ncase].focus[0] = header_len;
+        cases[ncase].focus[1] = len;
+        cases[ncase].focus_count = 2;
+        ncase++;
+    }
+
+    len = build_padded_get((char *)header_exact, sizeof(header_exact), (size_t)MAX_HEADER, 1);
+    if (len != 0) {
+        cases[ncase].name = "header-exact-cap";
+        cases[ncase].wire = header_exact;
+        cases[ncase].len = len;
+        cases[ncase].header_len = len;
+        cases[ncase].expected_rc = 1;
+        cases[ncase].expected_len = len;
+        cases[ncase].focus[0] = len - 4;
+        cases[ncase].focus[1] = len;
+        cases[ncase].focus[2] = (size_t)MAX_HEADER;
+        cases[ncase].focus_count = 3;
+        ncase++;
+    }
+
+    len = build_padded_get((char *)header_over, sizeof(header_over), (size_t)MAX_HEADER + 1, 1);
+    if (len != 0) {
+        cases[ncase].name = "header-over-cap";
+        cases[ncase].wire = header_over;
+        cases[ncase].len = len;
+        cases[ncase].header_len = len;
+        cases[ncase].expected_rc = REQ_HEADER_TOO_LARGE;
+        cases[ncase].expected_len = 0;
+        cases[ncase].focus[0] = (size_t)MAX_HEADER;
+        cases[ncase].focus[1] = len - 4;
+        cases[ncase].focus[2] = len;
+        cases[ncase].focus_count = 3;
+        ncase++;
+    }
+
+    if (!seg_build_cl_wire(cl_cap, sizeof(cl_cap), (size_t)MAX_BODY,
+                           (size_t)MAX_BODY, &len, &header_len)) len = 0;
+    if (len != 0) {
+        cases[ncase].name = "cl-body-cap-exact";
+        cases[ncase].wire = cl_cap;
+        cases[ncase].len = len;
+        cases[ncase].header_len = header_len;
+        cases[ncase].expected_rc = 1;
+        cases[ncase].expected_len = header_len + (size_t)MAX_BODY;
+        cases[ncase].focus[0] = header_len;
+        cases[ncase].focus[1] = header_len + (size_t)MAX_BODY;
+        cases[ncase].focus[2] = len;
+        cases[ncase].focus_count = 3;
+        ncase++;
+    }
+
+    if (!seg_build_cl_wire(cl_cap_short, sizeof(cl_cap_short), (size_t)MAX_BODY,
+                           (size_t)MAX_BODY - 1, &len, &header_len)) len = 0;
+    if (len != 0) {
+        cases[ncase].name = "cl-body-cap-short";
+        cases[ncase].wire = cl_cap_short;
+        cases[ncase].len = len;
+        cases[ncase].header_len = header_len;
+        cases[ncase].expected_rc = REQ_INCOMPLETE_BODY;
+        cases[ncase].expected_len = 0;
+        cases[ncase].focus[0] = header_len;
+        cases[ncase].focus[1] = len;
+        cases[ncase].focus_count = 2;
+        ncase++;
+    }
+
+    if (!seg_build_chunked_wire(chunk_cap, sizeof(chunk_cap), (size_t)MAX_BODY,
+                                &len, &header_len)) len = 0;
+    if (len != 0) {
+        cases[ncase].name = "chunk-body-cap-exact";
+        cases[ncase].wire = chunk_cap;
+        cases[ncase].len = len;
+        cases[ncase].header_len = header_len;
+        cases[ncase].expected_rc = 1;
+        cases[ncase].expected_len = header_len + (size_t)MAX_BODY;
+        cases[ncase].focus[0] = header_len;
+        cases[ncase].focus[1] = len - 5;
+        cases[ncase].focus[2] = len;
+        cases[ncase].focus_count = 3;
+        ncase++;
+    }
+
+    if (!seg_build_chunked_wire(chunk_over, sizeof(chunk_over), (size_t)MAX_BODY + 1,
+                                &len, &header_len)) len = 0;
+    if (len != 0) {
+        cases[ncase].name = "chunk-body-cap-over";
+        cases[ncase].wire = chunk_over;
+        cases[ncase].len = len;
+        cases[ncase].header_len = header_len;
+        cases[ncase].expected_rc = REQ_TOO_LARGE;
+        cases[ncase].expected_len = 0;
+        cases[ncase].focus[0] = header_len;
+        cases[ncase].focus[1] = len - 5;
+        cases[ncase].focus[2] = len;
+        cases[ncase].focus_count = 3;
+        ncase++;
+    }
+
+    TEST("read segmentation: interpretation independent of read boundaries");
+    memset(&stats, 0, sizeof(stats));
+    if (ncase != 19) {
+        stats.harness_errors++;
+    } else {
+        for (i = 0; i < ncase; i++) seg_run_case(&cases[i], &stats);
+    }
+    if (stats.mismatches == 0 && stats.harness_errors == 0) {
+        PASS();
+        printf("    segmentation comparisons: %zu across %zu wire images\n",
+               stats.comparisons, ncase);
+    } else {
+        FAIL("a segmented stream diverged from the bulk reference");
+        printf("    first mismatch: case=%s pattern=%s cut=%zu expected=%d got=%d "
+               "(mismatches=%zu harness-errors=%zu comparisons=%zu)\n",
+               stats.first_case ? stats.first_case : "none",
+               stats.first_pattern ? stats.first_pattern : "none",
+               stats.first_cut, stats.expected, stats.got,
+               stats.mismatches, stats.harness_errors, stats.comparisons);
+    }
+}
+
 static void t_drain_consumes_until_peer_eof(void) {
     static const char input[] = "abcdef";
     int sv[2];
@@ -1525,6 +2320,10 @@ static void t_rate_per_ip_isolation(void) {
 }
 
 int main(void) {
+    /* The real server ignores SIGPIPE for the same reason the bulk-writer
+     * threads in these tests must: an early-rejected request can close its
+     * read end while the finite writer is still emptying the socket buffer. */
+    signal(SIGPIPE, SIG_IGN);
     printf("HLSE Server — JSON parser / escaper / rate-limit tests\n");
     printf("══════════════════════════════════════════\n\n");
     t_json_basic();
@@ -1574,6 +2373,7 @@ int main(void) {
     t_framing_core_matrix();
     t_framing_head_precedence_matrix();
     t_framing_chunk_wire_matrix();
+    t_read_segmentation_independence();
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();

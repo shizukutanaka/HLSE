@@ -214,6 +214,20 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
   above the 65% gate.
 
 ### Added
+- **`hlse-server` request-read segmentation independence is now regression-pinned.**
+  The 5,376-case framing matrix fixed the meaning of complete wire images but
+  always wrote each image before reading it, leaving open whether the same
+  bytes could be interpreted differently when read(2) returned them in another
+  segmentation. A socketpair-backed property harness now compares 19
+  representative normal, chunked, boundary, incomplete, and malformed wire
+  images across 1,706 forced-segmentation runs: exhaustive single-cut sweeps
+  for small images, CRLF-boundary streams, byte-wise streams or cap/focus
+  windows, and reproducible random multi-cut streams. Positive outcomes compare
+  the exact logical bytes and parsed request line, not only the status class;
+  the byte-wise precondition is independently instrumented so the test cannot
+  pass vacuously. No segmentation-dependent divergence was found. This is test
+  coverage only; server runtime behavior is unchanged. +1 server unit property
+  group.
 - **`hlse-server` request-framing regression coverage is now structural rather
   than example-based.** A socketpair-backed generator cross-checks 5,376
   exact-wire cases drawn from HTTP/1.0/1.1/1.2, Host presence/multiplicity/
