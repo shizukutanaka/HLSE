@@ -1967,13 +1967,17 @@ static void t_read_segmentation_independence(void) {
     static unsigned char te_cl[256];
     static unsigned char te10[256];
     static unsigned char head_nul[256];
+    static unsigned char te_trailer_nul[384];
+    static unsigned char te_trailer_tab[384];
+    static unsigned char te_trailer_boundary_nul[384];
+    static unsigned char te_trailer_bare_lf[384];
     static unsigned char header_exact[MAX_HEADER + 16];
     static unsigned char header_over[MAX_HEADER + 16];
     static unsigned char cl_cap[MAX_REQUEST + 128];
     static unsigned char cl_cap_short[MAX_REQUEST + 128];
     static unsigned char chunk_cap[MAX_REQUEST + 128];
     static unsigned char chunk_over[MAX_REQUEST + 128];
-    SegCase cases[20];
+    SegCase cases[24];
     size_t ncase = 0;
     size_t len;
     size_t header_len;
@@ -2064,6 +2068,48 @@ static void t_read_segmentation_independence(void) {
         "alth HTTP/1.1\r\n"
         "Host: x\r\n"
         "\r\n";
+    static const char te_trailer_nul_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "X-Control: va\0"
+        "l\r\n"
+        "\r\n";
+    static const char te_trailer_tab_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "X-Control: va\t"
+        "l\r\n"
+        "\r\n";
+    static const char te_trailer_boundary_nul_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "X-Control: v\r\n"
+        "\r\0";
+    static const char te_trailer_bare_lf_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "X-Control: v\n"
+        "\r\n";
 
 #define ADD_STATIC_CASE(field, literal, case_name, expect, explen) do { \
         len = seg_copy_static(field, sizeof(field), (literal), sizeof(literal) - 1); \
@@ -2094,6 +2140,12 @@ static void t_read_segmentation_independence(void) {
     ADD_STATIC_CASE(te_cl, te_cl_wire, "te-cl-precedence", 1, 0);
     ADD_STATIC_CASE(te10, te10_wire, "te-http10", REQ_BAD_TRANSFER_ENCODING, 0);
     ADD_STATIC_CASE(head_nul, head_nul_wire, "head-nul-target", REQ_BAD_REQUEST_LINE, 0);
+    ADD_STATIC_CASE(te_trailer_nul, te_trailer_nul_wire, "te-trailer-nul-value", REQ_BAD_HEADER_SYNTAX, 0);
+    ADD_STATIC_CASE(te_trailer_tab, te_trailer_tab_wire, "te-trailer-tab-value", 1, 0);
+    ADD_STATIC_CASE(te_trailer_boundary_nul, te_trailer_boundary_nul_wire,
+                    "te-trailer-boundary-nul", REQ_BAD_TRANSFER_ENCODING, 0);
+    ADD_STATIC_CASE(te_trailer_bare_lf, te_trailer_bare_lf_wire,
+                    "te-trailer-bare-lf", REQ_BAD_TRANSFER_ENCODING, 0);
 #undef ADD_STATIC_CASE
 
     /* The chunked positive logical length is the header plus the 28 decoded
@@ -2226,7 +2278,7 @@ static void t_read_segmentation_independence(void) {
 
     TEST("read segmentation: interpretation independent of read boundaries");
     memset(&stats, 0, sizeof(stats));
-    if (ncase != 20) {
+    if (ncase != 24) {
         stats.harness_errors++;
     } else {
         for (i = 0; i < ncase; i++) seg_run_case(&cases[i], &stats);
@@ -2483,6 +2535,288 @@ static void t_chunk_extension_grammar_boundaries(void) {
     else FAIL("a malformed chunk extension was silently ignored");
 }
 
+typedef struct {
+    const char *name;
+    const char *prefix;
+    const char *suffix;
+    int tab_valid;
+} CtlTrailerPosition;
+
+/* Build a complete chunked wire whose trailer-section bytes are prefix, one
+ * explicit control octet, then suffix. Keeping the octet outside C-string
+ * operations is what lets NUL be measured as input rather than becoming the
+ * end of the test fixture itself. */
+static int
+ctl_build_trailer_insertion(unsigned char *wire, size_t cap,
+                            const char *prefix, unsigned char c,
+                            const char *suffix,
+                            size_t *out_len, size_t *header_len) {
+    static const char head[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n";
+    static const char chunk_prefix[] = "2\r\n{}\r\n0\r\n";
+    size_t len = 0;
+
+    if (!seg_append_mem(wire, cap, &len, head, sizeof(head) - 1)) return 0;
+    *header_len = len;
+    if (!seg_append_mem(wire, cap, &len, chunk_prefix, sizeof(chunk_prefix) - 1) ||
+        !seg_append_mem(wire, cap, &len, prefix, strlen(prefix)) ||
+        !seg_append_mem(wire, cap, &len, &c, 1) ||
+        !seg_append_mem(wire, cap, &len, suffix, strlen(suffix)))
+        return 0;
+    *out_len = len;
+    return 1;
+}
+
+static int
+ctl_build_trailer_lines_wire(unsigned char *wire, size_t cap,
+                             const size_t *line_lens, size_t line_count,
+                             size_t *out_len, size_t *header_len) {
+    static const char head[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n";
+    static const char chunk_prefix[] = "2\r\n{}\r\n0\r\n";
+    size_t len = 0;
+    size_t line;
+
+    if (!seg_append_mem(wire, cap, &len, head, sizeof(head) - 1)) return 0;
+    *header_len = len;
+    if (!seg_append_mem(wire, cap, &len, chunk_prefix, sizeof(chunk_prefix) - 1))
+        return 0;
+    for (line = 0; line < line_count; line++) {
+        size_t line_len = line_lens[line];
+        size_t pad;
+        if (line_len < 3) return 0;
+        if (!seg_append_mem(wire, cap, &len, "X: ", 3)) return 0;
+        for (pad = 0; pad < line_len - 3; pad++) {
+            if (!seg_append_mem(wire, cap, &len, "a", 1)) return 0;
+        }
+        if (!seg_append_mem(wire, cap, &len, "\r\n", 2)) return 0;
+    }
+    if (!seg_append_mem(wire, cap, &len, "\r\n", 2)) return 0;
+    *out_len = len;
+    return 1;
+}
+
+/* The chunked line cap and trailer-section total cap are hard input limits,
+ * not scan windows after which the remainder can be reinterpreted. The exact
+ * boundary forms remain valid; one byte past either form is rejected as
+ * malformed chunked framing. */
+static void t_trailer_scanning_caps_are_hard(void) {
+    static unsigned char wire[16384];
+    static char buf[16384];
+    size_t exact_line[] = { (size_t)CHUNK_LINE_MAX - 1 };
+    size_t over_line[] = { (size_t)CHUNK_LINE_MAX };
+    size_t exact_total[8];
+    size_t over_total[8];
+    size_t len = 0;
+    size_t header_len = 0;
+    size_t trailer_bytes = 0;
+    size_t i;
+    int ok = 1;
+    int rc;
+
+    for (i = 0; i < 8; i++) {
+        exact_total[i] = 1022;
+        over_total[i] = 1022;
+    }
+    over_total[7] = 1023;
+    for (i = 0; i < 8; i++) trailer_bytes += exact_total[i] + 2;
+    if (trailer_bytes != (size_t)MAX_HEADER) ok = 0;
+    trailer_bytes = 0;
+    for (i = 0; i < 8; i++) trailer_bytes += over_total[i] + 2;
+    if (trailer_bytes != (size_t)MAX_HEADER + 1) ok = 0;
+
+    TEST("transfer-encoding: trailer scan caps are hard boundaries");
+    if (!ctl_build_trailer_lines_wire(wire, sizeof(wire), exact_line, 1,
+                                      &len, &header_len)) ok = 0;
+    rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+    if (rc != (int)(header_len + 2) || memcmp(buf + header_len, "{}", 2) != 0) ok = 0;
+
+    if (!ctl_build_trailer_lines_wire(wire, sizeof(wire), over_line, 1,
+                                      &len, &header_len)) ok = 0;
+    if (read_wire_request((const char *)wire, len, buf, sizeof(buf)) != REQ_BAD_TRANSFER_ENCODING) ok = 0;
+
+    if (!ctl_build_trailer_lines_wire(wire, sizeof(wire), exact_total, 8,
+                                      &len, &header_len)) ok = 0;
+    rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+    if (rc != (int)(header_len + 2) || memcmp(buf + header_len, "{}", 2) != 0) ok = 0;
+
+    if (!ctl_build_trailer_lines_wire(wire, sizeof(wire), over_total, 8,
+                                      &len, &header_len)) ok = 0;
+    if (read_wire_request((const char *)wire, len, buf, sizeof(buf)) != REQ_BAD_TRANSFER_ENCODING) ok = 0;
+
+    if (ok) PASS();
+    else FAIL("a trailer cap was silently treated as a scan cutoff");
+}
+
+static void t_control_trailer_matrix(void) {
+    static const CtlTrailerPosition positions[] = {
+        { "field-name", "X-Ctr", "ol: v\r\n\r\n", 0 },
+        { "field-name-end", "X-Control", ": v\r\n\r\n", 0 },
+        { "value-start", "X-Control:", " v\r\n\r\n", 1 },
+        { "value", "X-Control: va", "l\r\n\r\n", 1 },
+        { "line-start", "", "X-Control: v\r\n\r\n", 0 },
+        { "line-end", "X-Control: v", "\r\n\r\n", 1 },
+        { "terminator", "X-Control: v\r\n", "\r\n", 0 }
+    };
+    size_t pos;
+    size_t cases = 0;
+    size_t mismatches = 0;
+    size_t first_pos = 0;
+    unsigned int first_octet = 0;
+    int first_expected = 0;
+    int first_got = 0;
+    unsigned int c;
+
+    TEST("control matrix: trailer octets keep position-specific grammar");
+    for (pos = 0; pos < sizeof(positions) / sizeof(positions[0]); pos++) {
+        for (c = 0; c <= 0x7f; c++) {
+            unsigned char wire[512];
+            char buf[512];
+            size_t len = 0;
+            size_t header_len = 0;
+            int expected;
+            int rc;
+
+            if (c > 0x1f && c != 0x7f) continue;
+            if (!ctl_build_trailer_insertion(wire, sizeof(wire),
+                                             positions[pos].prefix,
+                                             (unsigned char)c,
+                                             positions[pos].suffix,
+                                             &len, &header_len))
+                break;
+            /* CR and LF are chunk-line structure before they can be trailer
+             * field content: a bare LF or a CR not immediately followed by LF
+             * is malformed chunked framing. Other octets reach the shared
+             * field-line validator; HTAB is valid field content only in the
+             * value positions. */
+            if (c == '\r' || c == '\n')
+                expected = REQ_BAD_TRANSFER_ENCODING;
+            else if (positions[pos].tab_valid && c == '\t')
+                expected = (int)(header_len + 2);
+            else
+                expected = REQ_BAD_HEADER_SYNTAX;
+            rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+            cases++;
+            if (rc != expected ||
+                (rc > 0 && memcmp(buf + header_len, "{}", 2) != 0)) {
+                if (mismatches == 0) {
+                    first_pos = pos;
+                    first_octet = c;
+                    first_expected = expected;
+                    first_got = rc;
+                }
+                mismatches++;
+            }
+        }
+    }
+    if (cases == 231 && mismatches == 0) PASS();
+    else {
+        FAIL("a control octet in a trailer was not classified by its position");
+        printf("    first mismatch: position=%s octet=%02x expected=%d got=%d "
+               "(mismatches=%zu cases=%zu)\n",
+               positions[first_pos].name, first_octet, first_expected, first_got,
+               mismatches, cases);
+    }
+}
+
+/* Replace one exact CR or LF in the trailer-section structure. Unlike the
+ * insertion matrix above, this fixes the interpretation of octets that occupy
+ * the delimiter positions themselves: no replacement octet may move or widen
+ * the interpreted body/trailer boundary. */
+static void t_control_trailer_boundary_matrix(void) {
+    static const unsigned char trailer[] = "X-Control: v\r\n\r\n";
+    static const struct {
+        const char *name;
+        size_t offset;
+        unsigned char original;
+    } boundaries[] = {
+        { "trailer-line-cr", 12, '\r' },
+        { "trailer-line-lf", 13, '\n' },
+        { "terminator-cr", 14, '\r' },
+        { "terminator-lf", 15, '\n' }
+    };
+    size_t pos;
+    size_t cases = 0;
+    size_t mismatches = 0;
+    size_t harness_errors = 0;
+    size_t first_pos = 0;
+    unsigned int first_octet = 0;
+    int first_expected = 0;
+    int first_got = 0;
+    unsigned int c;
+
+    TEST("control matrix: trailer CR/LF delimiter positions stay exact");
+    for (pos = 0; pos < sizeof(boundaries) / sizeof(boundaries[0]); pos++) {
+        if (boundaries[pos].offset >= sizeof(trailer) - 1 ||
+            trailer[boundaries[pos].offset] != boundaries[pos].original) {
+            harness_errors++;
+            break;
+        }
+        for (c = 0; c <= 0x7f; c++) {
+            static const char head[] =
+                "POST /api/v1/scan/url HTTP/1.1\r\n"
+                "Host: x\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "\r\n";
+            static const char chunk_prefix[] = "2\r\n{}\r\n0\r\n";
+            unsigned char wire[512];
+            char buf[512];
+            size_t len = 0;
+            size_t header_len = 0;
+            int expected;
+            int rc;
+            unsigned char ch = (unsigned char)c;
+
+            if (c > 0x1f && c != 0x7f) continue;
+            if (!seg_append_mem(wire, sizeof(wire), &len, head, sizeof(head) - 1))
+                { harness_errors++; break; }
+            header_len = len;
+            if (!seg_append_mem(wire, sizeof(wire), &len, chunk_prefix, sizeof(chunk_prefix) - 1) ||
+                !seg_append_mem(wire, sizeof(wire), &len, trailer, boundaries[pos].offset) ||
+                !seg_append_mem(wire, sizeof(wire), &len, &ch, 1) ||
+                !seg_append_mem(wire, sizeof(wire), &len,
+                                trailer + boundaries[pos].offset + 1,
+                                (sizeof(trailer) - 1) - boundaries[pos].offset - 1)) {
+                harness_errors++;
+                break;
+            }
+
+            if ((boundaries[pos].original == '\r' && c == '\r') ||
+                (boundaries[pos].original == '\n' && c == '\n'))
+                expected = (int)(header_len + 2);
+            else
+                expected = REQ_BAD_TRANSFER_ENCODING;
+            rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+            cases++;
+            if (rc != expected ||
+                (rc > 0 && memcmp(buf + header_len, "{}", 2) != 0)) {
+                if (mismatches == 0) {
+                    first_pos = pos;
+                    first_octet = c;
+                    first_expected = expected;
+                    first_got = rc;
+                }
+                mismatches++;
+            }
+        }
+        if (harness_errors) break;
+    }
+    if (cases == 132 && mismatches == 0 && harness_errors == 0) PASS();
+    else {
+        FAIL("a control octet changed a trailer delimiter position");
+        printf("    first mismatch: boundary=%s octet=%02x expected=%d got=%d "
+               "(mismatches=%zu harness-errors=%zu cases=%zu)\n",
+               boundaries[first_pos].name, first_octet, first_expected, first_got,
+               mismatches, harness_errors, cases);
+    }
+}
+
 static void t_control_body_framing_is_octet_exact(void) {
     static const char cl_head[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
@@ -2713,6 +3047,9 @@ int main(void) {
     t_control_head_matrix();
     t_control_chunk_size_matrix();
     t_chunk_extension_grammar_boundaries();
+    t_trailer_scanning_caps_are_hard();
+    t_control_trailer_matrix();
+    t_control_trailer_boundary_matrix();
     t_control_body_framing_is_octet_exact();
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
