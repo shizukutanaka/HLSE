@@ -1447,11 +1447,13 @@ scan_content_length(const char *buf, size_t header_end, size_t *out) {
  * The header block is capped independently at MAX_HEADER bytes through its
  * terminating CRLFCRLF: without that separate ceiling the sum cap for header
  * plus body would let an unfinished or overlarge header occupy MAX_REQUEST
- * bytes and then be dispatched as if it were complete. Transfer-Encoding is
- * resolved first because it overrides Content-Length: a single final chunked
- * coding is decoded, other codings are explicit errors. Without
- * Transfer-Encoding, reads are limited to the declared body length; bytes
- * already coalesced past that boundary are cut off before dispatch so the
+ * bytes and then be dispatched as if it were complete. For HTTP/1.1-or-later
+ * requests, Transfer-Encoding is resolved first because it overrides
+ * Content-Length: a single final chunked coding is decoded, other codings are
+ * explicit errors. HTTP/1.0 predates Transfer-Encoding, so its presence there
+ * is faulty framing regardless of how the coding list itself is formed.
+ * Without Transfer-Encoding, reads are limited to the declared body length;
+ * bytes already coalesced past that boundary are cut off before dispatch so the
  * parsed body can never be longer than Content-Length. With neither framing
  * field the request has no body, as HTTP framing specifies. The request line
  * and every field line are validated before Transfer-Encoding or
@@ -1511,6 +1513,13 @@ read_request(int fd, char *buf, size_t cap, RequestLine *request_line) {
                     if (head_status != 0) return head_status;
                 }
                 te_status = scan_transfer_encoding(buf, header_end);
+                /* RFC 9112 section 6.1: Transfer-Encoding was added in
+                 * HTTP/1.1, and an HTTP/1.0 message carrying it must be
+                 * treated as faulty framing even when Content-Length is
+                 * present. That requirement takes precedence over the
+                 * version-independent supported/unsupported coding split. */
+                if (request_line->http_minor == 0 && te_status != 0)
+                    return REQ_BAD_TRANSFER_ENCODING;
                 if (te_status == REQ_BAD_TRANSFER_ENCODING) return REQ_BAD_TRANSFER_ENCODING;
                 if (te_status == REQ_UNSUPPORTED_TRANSFER_ENCODING) return REQ_UNSUPPORTED_TRANSFER_ENCODING;
                 if (te_status == 1) {

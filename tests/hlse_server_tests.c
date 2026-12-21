@@ -934,6 +934,52 @@ static void t_te_chunk_cap(void) {
     else FAIL("an over-cap chunk size was accepted");
 }
 
+static void t_http10_transfer_encoding_is_faulty(void) {
+    static const char wire_chunked[] =
+        "POST /api/v1/scan/url HTTP/1.0\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n";
+    static const char wire_gzip_chunked[] =
+        "POST /api/v1/scan/url HTTP/1.0\r\n"
+        "Transfer-Encoding: gzip, chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n";
+    static const char wire_te_cl[] =
+        "POST /api/v1/scan/url HTTP/1.0\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 28\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n";
+    static const char wire_cl[] =
+        "POST /api/v1/scan/url HTTP/1.0\r\n"
+        "Content-Length: 28\r\n"
+        "\r\n"
+        "{\"url\":\"https://github.com\"}";
+    static const char body[] = "{\"url\":\"https://github.com\"}";
+    char buf[512];
+    size_t cl_header_len = (size_t)(strstr(wire_cl, "\r\n\r\n") - wire_cl) + 4;
+    int cl_rc;
+
+    TEST("http/1.0: any transfer-encoding is faulty framing");
+    cl_rc = read_wire_request(wire_cl, sizeof(wire_cl) - 1, buf, sizeof(buf));
+    if (cl_rc == (int)(cl_header_len + sizeof(body) - 1) &&
+        memcmp(buf + cl_header_len, body, sizeof(body) - 1) == 0 &&
+        read_wire_request(wire_chunked, sizeof(wire_chunked) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_gzip_chunked, sizeof(wire_gzip_chunked) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING &&
+        read_wire_request(wire_te_cl, sizeof(wire_te_cl) - 1, buf, sizeof(buf)) == REQ_BAD_TRANSFER_ENCODING) PASS();
+    else FAIL("HTTP/1.0 transfer-encoding was interpreted as valid framing");
+}
+
 static void t_drain_consumes_until_peer_eof(void) {
     static const char input[] = "abcdef";
     int sv[2];
@@ -1068,6 +1114,7 @@ int main(void) {
     t_te_malformed_trailer_rejected();
     t_te_incomplete_chunk_rejected();
     t_te_chunk_cap();
+    t_http10_transfer_encoding_is_faulty();
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();
