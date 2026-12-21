@@ -1971,13 +1971,15 @@ static void t_read_segmentation_independence(void) {
     static unsigned char te_trailer_tab[384];
     static unsigned char te_trailer_boundary_nul[384];
     static unsigned char te_trailer_bare_lf[384];
+    static unsigned char te_trailing_garbage[384];
+    static unsigned char te_trailing_pipelined[512];
     static unsigned char header_exact[MAX_HEADER + 16];
     static unsigned char header_over[MAX_HEADER + 16];
     static unsigned char cl_cap[MAX_REQUEST + 128];
     static unsigned char cl_cap_short[MAX_REQUEST + 128];
     static unsigned char chunk_cap[MAX_REQUEST + 128];
     static unsigned char chunk_over[MAX_REQUEST + 128];
-    SegCase cases[24];
+    SegCase cases[26];
     size_t ncase = 0;
     size_t len;
     size_t header_len;
@@ -2110,6 +2112,28 @@ static void t_read_segmentation_independence(void) {
         "0\r\n"
         "X-Control: v\n"
         "\r\n";
+    static const char te_trailing_garbage_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n"
+        "X";
+    static const char te_trailing_pipelined_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1c\r\n"
+        "{\"url\":\"https://github.com\"}\r\n"
+        "0\r\n"
+        "\r\n"
+        "GET /api/v1/health HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n";
 
 #define ADD_STATIC_CASE(field, literal, case_name, expect, explen) do { \
         len = seg_copy_static(field, sizeof(field), (literal), sizeof(literal) - 1); \
@@ -2146,6 +2170,10 @@ static void t_read_segmentation_independence(void) {
                     "te-trailer-boundary-nul", REQ_BAD_TRANSFER_ENCODING, 0);
     ADD_STATIC_CASE(te_trailer_bare_lf, te_trailer_bare_lf_wire,
                     "te-trailer-bare-lf", REQ_BAD_TRANSFER_ENCODING, 0);
+    ADD_STATIC_CASE(te_trailing_garbage, te_trailing_garbage_wire,
+                    "te-trailing-garbage", 1, 0);
+    ADD_STATIC_CASE(te_trailing_pipelined, te_trailing_pipelined_wire,
+                    "te-trailing-pipelined", 1, 0);
 #undef ADD_STATIC_CASE
 
     /* The chunked positive logical length is the header plus the 28 decoded
@@ -2278,7 +2306,7 @@ static void t_read_segmentation_independence(void) {
 
     TEST("read segmentation: interpretation independent of read boundaries");
     memset(&stats, 0, sizeof(stats));
-    if (ncase != 24) {
+    if (ncase != 26) {
         stats.harness_errors++;
     } else {
         for (i = 0; i < ncase; i++) seg_run_case(&cases[i], &stats);
@@ -2952,6 +2980,30 @@ static void t_drain_open_writer_is_time_bounded(void) {
     else FAIL("an idle open writer was not bounded by the drain deadline");
 }
 
+static void t_prepare_close_consumes_unread_input(void) {
+    static const char input[] = "trailing";
+    int sv[2];
+    ConnCtx cx;
+    char c = '?';
+    ssize_t n = -1;
+    int prepared = 0;
+
+    TEST("connection close: unread trailing input is drained");
+    memset(&cx, 0, sizeof(cx));
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        write_all(sv[0], input, sizeof(input) - 1);
+        shutdown(sv[0], SHUT_WR);
+        cx.fd = sv[1];
+        prepare_connection_close(&cx);
+        prepared = cx.close_prepared;
+        n = read(sv[1], &c, 1);
+        close(sv[0]);
+        close(sv[1]);
+    }
+    if (prepared && n == 0) PASS();
+    else FAIL("close preparation left trailing input unread");
+}
+
 /* rate_limit_check() tests. Each test uses a distinct fake IP so the shared
  * g_rate_buckets table (module-global, since we #include hlse_server.c
  * directly) doesn't cross-contaminate between tests. */
@@ -3054,6 +3106,7 @@ int main(void) {
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();
+    t_prepare_close_consumes_unread_input();
     t_rate_fresh_ip_allowed();
     t_rate_burst_within_limit();
     t_rate_exceeds_limit();

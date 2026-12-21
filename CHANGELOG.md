@@ -5,6 +5,21 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` successful responses now close cleanly when trailing or
+  pipelined bytes follow the one accepted request.** One-request-per-connection
+  semantics already kept those bytes out of the dispatched body, but TCP
+  segmentation could leave them unread in the socket when the terminal
+  `Content-Length` byte or chunked terminal blank line completed the message.
+  Closing in that state could reset the connection: the scan response still had
+  its correct status and body, yet a client reading through end-of-file received
+  `ECONNRESET` instead of an orderly EOF. Close preparation is now shared by
+  success and early-error paths: the response write side is half-closed first,
+  then only the bounded remainder is discarded before the final close. The
+  extra bytes are never re-read as another request, response status/body are
+  unchanged, and the discard remains capped in bytes and time. +1 server unit
+  case, +2 chunked trailing/pipelined wire images in the segmentation matrix,
+  +7 server integration cases, and a repeatable measurement probe under
+  `tests/afterchunk_probe.py`.
 - **`hlse-server` no longer lets an embedded NUL hide the request-head
   terminator.** The reader searched for CRLFCRLF with `strstr`, so a NUL in
   the request line or a header field made a complete wire image look like an

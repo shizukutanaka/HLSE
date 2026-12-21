@@ -312,6 +312,138 @@ sys.stdout.write(code + ' ' + response_body.decode('latin1', 'replace'))
 RAW_POST_PY
 }
 
+# Send one complete request followed by bytes outside that message. The split
+# modes first let the server consume the header block, then send the body and
+# trailing bytes together. For chunked input the valid chunk extension is sized
+# so that, when the encoded stream reaches the decoder in one staging read, the
+# terminal blank line ends exactly at its 1024-byte boundary. The measurement
+# probe showed that this leaves the trailing byte stream already delivered but
+# outside the bytes consumed when the message completes. The helper reports
+# transport facts; the expected values are fixed in the checks.
+raw_after_message() {
+  python3 - "$PORT" "$1" <<'RAW_AFTER_MESSAGE_PY'
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+mode = sys.argv[2]
+body = b'{"url":"https://github.com"}'
+pipelined = (b'GET /api/v1/health HTTP/1.1\r\n'
+             b'Host: 127.0.0.1\r\n'
+             b'Connection: close\r\n\r\n')
+
+def aligned_chunks(with_trailer):
+    terminal = b'0\r\nX-T: v\r\n\r\n' if with_trailer else b'0\r\n\r\n'
+    size_hex = hex(len(body))[2:].encode('ascii')
+    fixed = len(size_hex) + 2 + len(body) + 2 + len(terminal)
+    ext_len = 1024 - fixed
+    filler_len = ext_len - len(b';x=')
+    if filler_len < 0:
+        raise SystemExit('aligned chunk fixture impossible')
+    encoded = (size_hex + b';x=' + b'a' * filler_len + b'\r\n' +
+               body + b'\r\n' + terminal)
+    if len(encoded) != 1024:
+        raise SystemExit('aligned chunk fixture length mismatch')
+    return encoded
+
+def heads_for(framing):
+    if framing == 'cl':
+        return (b'POST /api/v1/scan/url HTTP/1.1\r\n'
+                b'Host: 127.0.0.1\r\n'
+                b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n'
+                b'Connection: close\r\n\r\n'), body
+    if framing == 'te':
+        return (b'POST /api/v1/scan/url HTTP/1.1\r\n'
+                b'Host: 127.0.0.1\r\n'
+                b'Transfer-Encoding: chunked\r\n'
+                b'Connection: close\r\n\r\n'), aligned_chunks(False)
+    if framing == 'te-trailer':
+        return (b'POST /api/v1/scan/url HTTP/1.1\r\n'
+                b'Host: 127.0.0.1\r\n'
+                b'Transfer-Encoding: chunked\r\n'
+                b'Connection: close\r\n\r\n'), aligned_chunks(True)
+    raise SystemExit('unknown framing')
+
+def extra_for(kind):
+    if kind == 'garbage':
+        return b'X'
+    if kind == 'pipelined':
+        return pipelined
+    raise SystemExit('unknown trailing kind')
+
+parts = mode.split('-')
+arrival = parts[-2]
+kind = parts[-1]
+framing = '-'.join(parts[:-2])
+head, framed = heads_for(framing)
+extra = extra_for(kind)
+if kind == 'pipelined':
+    # Pipelining is the meaningful case before the first request has opted out
+    # of persistence. The server still answers with Connection: close because
+    # it implements exactly one request per connection.
+    close_header = b'Connection: close\r\n'
+    if close_header not in head:
+        raise SystemExit('pipelined fixture lacks connection header')
+    head = head.replace(close_header, b'', 1)
+
+s = socket.create_connection(('127.0.0.1', port), timeout=3)
+s.settimeout(3)
+transport = 'eof'
+send_error = ''
+try:
+    if arrival == 'split':
+        s.sendall(head)
+        time.sleep(0.05)
+        s.sendall(framed + extra)
+    elif arrival == 'coalesced':
+        s.sendall(head + framed + extra)
+    else:
+        raise SystemExit('unknown arrival')
+    try:
+        s.shutdown(socket.SHUT_WR)
+    except OSError as exc:
+        send_error = 'shutdown:' + type(exc).__name__
+except OSError as exc:
+    transport = 'send:' + type(exc).__name__
+
+out = b''
+if transport == 'eof':
+    try:
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+    except ConnectionResetError:
+        transport = 'reset'
+    except socket.timeout:
+        transport = 'timeout'
+    except OSError as exc:
+        transport = 'recv:' + type(exc).__name__
+s.close()
+if send_error and transport == 'eof':
+    transport = send_error
+
+parts = out.split(b'\r\n\r\n', 1)
+first = parts[0].split(b'\r\n', 1)[0].split()
+code = first[1].decode('ascii') if len(first) >= 2 else '000'
+response_body = parts[1] if len(parts) == 2 else b''
+length = None
+for line in parts[0].split(b'\r\n')[1:]:
+    if line.lower().startswith(b'content-length:'):
+        try:
+            length = int(line.split(b':', 1)[1].strip())
+        except ValueError:
+            pass
+complete = 1 if length is not None and len(response_body) >= length else 0
+responses = out.count(b'HTTP/1.1 ')
+sys.stdout.write('%s responses=%d transport=%s complete=%d %s' %
+                 (code, responses, transport, complete,
+                  response_body.decode('latin1', 'replace')))
+RAW_AFTER_MESSAGE_PY
+}
+
 # Send header-completeness probes whose wire image ends at EOF. Unlike
 # raw_post, these requests intentionally omit the CRLFCRLF header terminator;
 # the fixed expected result is part of each check below, not derived from the
@@ -869,6 +1001,20 @@ check "repeated transfer-encoding fields combine in order" \
   "$(raw_post te-multifield-unsupported)" '501 {"error":"unsupported Transfer-Encoding"}'
 check "transfer-encoding completes before connection EOF" \
   "$(raw_post te-live-chunked)" '200 {"kind":"url"'
+check "content-length trailing bytes do not reset a split response" \
+  "$(raw_after_message cl-split-garbage)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
+check "content-length pipelined bytes are not answered or reset when split" \
+  "$(raw_after_message cl-split-pipelined)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
+check "content-length coalesced pipelined bytes remain one response" \
+  "$(raw_after_message cl-coalesced-pipelined)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
+check "chunked trailing bytes do not reset a split response" \
+  "$(raw_after_message te-split-garbage)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
+check "chunked pipelined bytes are not answered or reset when split" \
+  "$(raw_after_message te-split-pipelined)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
+check "chunked coalesced pipelined bytes remain one response" \
+  "$(raw_after_message te-coalesced-pipelined)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
+check "chunked trailer trailing bytes do not reset a split response" \
+  "$(raw_after_message te-trailer-split-garbage)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
 check "unsupported transfer-encoding rejected" \
   "$(raw_post te-unsupported)" '501 {"error":"unsupported Transfer-Encoding"}'
 check "non-final chunked transfer coding rejected" \
