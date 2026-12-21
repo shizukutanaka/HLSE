@@ -1380,46 +1380,59 @@ static void t_framing_head_precedence_matrix(void) {
     }
 }
 
+/* Valid chunked wires are already fully crossed in the 4,608 core/head
+ * cases above. Only malformed and incomplete wires are repeated across the
+ * validation axes here: a valid body cannot distinguish whether head/Host
+ * validation truly preceded decoding, while these two cannot produce the
+ * same outcome if the order is wrong. */
 static void t_framing_chunk_wire_matrix(void) {
     size_t cases = 0;
     size_t mismatches = 0;
     MatrixMismatch first;
     int version;
+    int host;
+    int shape;
     int cl;
     int chunk_wire;
 
-    TEST("framing matrix: version x CL x chunk wire (72 cases)");
+    TEST("framing matrix: malformed/incomplete chunk precedence (768 cases)");
     memset(&first, 0, sizeof(first));
     for (version = 0; version < 3; version++) {
-        for (cl = 0; cl < 8; cl++) {
-            for (chunk_wire = 0; chunk_wire < 3; chunk_wire++) {
-                int got = 0;
-                cases++;
-                if (!run_matrix_case((MatrixVersion)version, MH_VALID,
-                                     MTE_CHUNKED, (MatrixCL)cl,
-                                     MHS_CLEAN, (MatrixChunkWire)chunk_wire,
-                                     &got)) {
-                    if (mismatches == 0) {
-                        first.version = (MatrixVersion)version;
-                        first.host = MH_VALID;
-                        first.te = MTE_CHUNKED;
-                        first.cl = (MatrixCL)cl;
-                        first.shape = MHS_CLEAN;
-                        first.chunk_wire = (MatrixChunkWire)chunk_wire;
-                        first.expected = matrix_expected_status(first.version, first.host,
-                                                                first.te, first.cl,
-                                                                first.shape, first.chunk_wire);
-                        first.got = got;
+        for (host = 0; host < 4; host++) {
+            for (shape = 0; shape < 4; shape++) {
+                for (cl = 0; cl < 8; cl++) {
+                    for (chunk_wire = 1; chunk_wire < 3; chunk_wire++) {
+                        int got = 0;
+                        cases++;
+                        if (!run_matrix_case((MatrixVersion)version, (MatrixHost)host,
+                                             MTE_CHUNKED, (MatrixCL)cl,
+                                             (MatrixHeadShape)shape,
+                                             (MatrixChunkWire)chunk_wire,
+                                             &got)) {
+                            if (mismatches == 0) {
+                                first.version = (MatrixVersion)version;
+                                first.host = (MatrixHost)host;
+                                first.te = MTE_CHUNKED;
+                                first.cl = (MatrixCL)cl;
+                                first.shape = (MatrixHeadShape)shape;
+                                first.chunk_wire = (MatrixChunkWire)chunk_wire;
+                                first.expected = matrix_expected_status(first.version, first.host,
+                                                                        first.te, first.cl,
+                                                                        first.shape,
+                                                                        first.chunk_wire);
+                                first.got = got;
+                            }
+                            mismatches++;
+                        }
                     }
-                    mismatches++;
                 }
             }
         }
     }
-    if (cases == 72 && mismatches == 0) PASS();
+    if (cases == 768 && mismatches == 0) PASS();
     else {
-        FAIL("chunk wire state did not keep priority over every CL state");
-        print_matrix_mismatch(&first, mismatches + (cases == 72 ? 0 : 1));
+        FAIL("chunk wire state did not keep the fixed validation/framing priority");
+        print_matrix_mismatch(&first, mismatches + (cases == 768 ? 0 : 1));
     }
 }
 
