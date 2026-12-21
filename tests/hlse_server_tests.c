@@ -1017,11 +1017,19 @@ static void t_te_chunk_cap(void) {
         "\r\n"
         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\r\n"
         "x";
+    static const char wire_bad_ext[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "10001;x \r\n"
+        "x";
     char buf[512];
 
     TEST("transfer-encoding: chunk over decoded body cap rejected");
     if (read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE &&
-        read_wire_request(wire_huge, sizeof(wire_huge) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE) PASS();
+        read_wire_request(wire_huge, sizeof(wire_huge) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE &&
+        read_wire_request(wire_bad_ext, sizeof(wire_bad_ext) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE) PASS();
     else FAIL("an over-cap chunk size was accepted");
 }
 
@@ -1958,13 +1966,14 @@ static void t_read_segmentation_independence(void) {
     static unsigned char te_incomplete[256];
     static unsigned char te_cl[256];
     static unsigned char te10[256];
+    static unsigned char head_nul[256];
     static unsigned char header_exact[MAX_HEADER + 16];
     static unsigned char header_over[MAX_HEADER + 16];
     static unsigned char cl_cap[MAX_REQUEST + 128];
     static unsigned char cl_cap_short[MAX_REQUEST + 128];
     static unsigned char chunk_cap[MAX_REQUEST + 128];
     static unsigned char chunk_over[MAX_REQUEST + 128];
-    SegCase cases[19];
+    SegCase cases[20];
     size_t ncase = 0;
     size_t len;
     size_t header_len;
@@ -2050,6 +2059,11 @@ static void t_read_segmentation_independence(void) {
         "Transfer-Encoding: chunked\r\n"
         "\r\n"
         "0\r\n\r\n";
+    static const char head_nul_wire[] =
+        "GET /api/v1/he\0"
+        "alth HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n";
 
 #define ADD_STATIC_CASE(field, literal, case_name, expect, explen) do { \
         len = seg_copy_static(field, sizeof(field), (literal), sizeof(literal) - 1); \
@@ -2079,6 +2093,7 @@ static void t_read_segmentation_independence(void) {
     ADD_STATIC_CASE(te_incomplete, te_incomplete_wire, "te-incomplete", REQ_INCOMPLETE_BODY, 0);
     ADD_STATIC_CASE(te_cl, te_cl_wire, "te-cl-precedence", 1, 0);
     ADD_STATIC_CASE(te10, te10_wire, "te-http10", REQ_BAD_TRANSFER_ENCODING, 0);
+    ADD_STATIC_CASE(head_nul, head_nul_wire, "head-nul-target", REQ_BAD_REQUEST_LINE, 0);
 #undef ADD_STATIC_CASE
 
     /* The chunked positive logical length is the header plus the 28 decoded
@@ -2211,7 +2226,7 @@ static void t_read_segmentation_independence(void) {
 
     TEST("read segmentation: interpretation independent of read boundaries");
     memset(&stats, 0, sizeof(stats));
-    if (ncase != 19) {
+    if (ncase != 20) {
         stats.harness_errors++;
     } else {
         for (i = 0; i < ncase; i++) seg_run_case(&cases[i], &stats);
@@ -2228,6 +2243,327 @@ static void t_read_segmentation_independence(void) {
                stats.first_pattern ? stats.first_pattern : "none",
                stats.first_cut, stats.expected, stats.got,
                stats.mismatches, stats.harness_errors, stats.comparisons);
+    }
+}
+
+/* NUL and the other control octets are not C string terminators or formatting
+ * noise on the wire: they are input bytes with position-specific HTTP grammar.
+ * These builders keep explicit lengths end-to-end so an embedded NUL cannot
+ * make the test itself look at a shorter wire than the server received. */
+typedef enum {
+    CTL_HEAD_REQUEST_LINE = 0,
+    CTL_HEAD_FIELD_NAME = 1,
+    CTL_HEAD_FIELD_VALUE = 2
+} CtlHeadKind;
+
+typedef struct {
+    const char *name;
+    const char *prefix;
+    const char *suffix;
+    CtlHeadKind kind;
+} CtlHeadPosition;
+
+static int
+ctl_build_insertion(unsigned char *wire, size_t cap,
+                    const char *prefix, unsigned char c, const char *suffix,
+                    size_t *out_len) {
+    size_t len = 0;
+
+    if (!seg_append_mem(wire, cap, &len, prefix, strlen(prefix))) return 0;
+    if (!seg_append_mem(wire, cap, &len, &c, 1)) return 0;
+    if (!seg_append_mem(wire, cap, &len, suffix, strlen(suffix))) return 0;
+    *out_len = len;
+    return 1;
+}
+
+static void t_control_head_matrix(void) {
+    static const CtlHeadPosition positions[] = {
+        { "method", "G", "T /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\n", CTL_HEAD_REQUEST_LINE },
+        { "target", "GET /api/v1/he", "alth HTTP/1.1\r\nHost: x\r\n\r\n", CTL_HEAD_REQUEST_LINE },
+        { "version", "GET /api/v1/health HTTP/1.", "1\r\nHost: x\r\n\r\n", CTL_HEAD_REQUEST_LINE },
+        { "field-name", "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nX-Ctr", "ol: v\r\n\r\n", CTL_HEAD_FIELD_NAME },
+        { "field-value", "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nX-Control: va", "l\r\n\r\n", CTL_HEAD_FIELD_VALUE }
+    };
+    size_t pos;
+    size_t cases = 0;
+    size_t mismatches = 0;
+    size_t first_pos = 0;
+    unsigned int first_octet = 0;
+    int first_expected = 0;
+    int first_got = 0;
+    unsigned int c;
+
+    TEST("control matrix: head octets keep position-specific grammar");
+    for (pos = 0; pos < sizeof(positions) / sizeof(positions[0]); pos++) {
+        for (c = 0; c <= 0x7f; c++) {
+            unsigned char wire[256];
+            char buf[512];
+            size_t len = 0;
+            int expected;
+            int rc;
+
+            if (c > 0x1f && c != 0x7f) continue;
+            if (!ctl_build_insertion(wire, sizeof(wire), positions[pos].prefix,
+                                     (unsigned char)c, positions[pos].suffix, &len))
+                break;
+            if (positions[pos].kind == CTL_HEAD_FIELD_VALUE && c == '\t')
+                expected = (int)len;
+            else if (positions[pos].kind == CTL_HEAD_REQUEST_LINE)
+                expected = REQ_BAD_REQUEST_LINE;
+            else
+                expected = REQ_BAD_HEADER_SYNTAX;
+            rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+            cases++;
+            if (rc != expected) {
+                if (mismatches == 0) {
+                    first_pos = pos;
+                    first_octet = c;
+                    first_expected = expected;
+                    first_got = rc;
+                }
+                mismatches++;
+            }
+        }
+    }
+    if (cases == 165 && mismatches == 0) PASS();
+    else {
+        FAIL("a control octet in the head was not classified by its position");
+        printf("    first mismatch: position=%s octet=%02x expected=%d got=%d "
+               "(mismatches=%zu cases=%zu)\n",
+               positions[first_pos].name, first_octet, first_expected, first_got,
+               mismatches, cases);
+    }
+}
+
+static int
+ctl_build_chunked_wire(unsigned char *wire, size_t cap,
+                       const unsigned char *size_line, size_t size_line_len,
+                       size_t *out_len, size_t *header_len) {
+    static const char head[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n";
+    static const char tail[] = "\r\n{}\r\n0\r\n\r\n";
+    size_t len = 0;
+
+    if (!seg_append_mem(wire, cap, &len, head, sizeof(head) - 1)) return 0;
+    *header_len = len;
+    if (!seg_append_mem(wire, cap, &len, size_line, size_line_len)) return 0;
+    if (!seg_append_mem(wire, cap, &len, tail, sizeof(tail) - 1)) return 0;
+    *out_len = len;
+    return 1;
+}
+
+static void t_control_chunk_size_matrix(void) {
+    static const char *part_names[] = { "size", "extension-name", "extension-value" };
+    size_t cases = 0;
+    size_t mismatches = 0;
+    unsigned int first_octet = 0;
+    int first_part = 0;
+    int first_got = 0;
+    unsigned int c;
+    int part;
+
+    TEST("control matrix: chunk-size lines reject control octets");
+    for (part = 0; part < 3; part++) {
+        for (c = 0; c <= 0x7f; c++) {
+            unsigned char line[64];
+            unsigned char wire[512];
+            char buf[512];
+            size_t line_len = 0;
+            size_t len = 0;
+            size_t header_len = 0;
+            const char *prefix;
+            const char *suffix;
+            int rc;
+
+            if (c > 0x1f && c != 0x7f) continue;
+            if (part == 0) {
+                prefix = "2";
+                suffix = "";
+            } else if (part == 1) {
+                prefix = "2;x";
+                suffix = "y=z";
+            } else {
+                prefix = "2;x=a";
+                suffix = "b";
+            }
+            {
+                unsigned char ch = (unsigned char)c;
+                if (!seg_append_mem(line, sizeof(line), &line_len, prefix, strlen(prefix)) ||
+                    !seg_append_mem(line, sizeof(line), &line_len, &ch, 1) ||
+                    !seg_append_mem(line, sizeof(line), &line_len, suffix, strlen(suffix)))
+                    break;
+            }
+            if (!ctl_build_chunked_wire(wire, sizeof(wire), line, line_len,
+                                        &len, &header_len))
+                break;
+            rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+            cases++;
+            if (rc != REQ_BAD_TRANSFER_ENCODING) {
+                if (mismatches == 0) {
+                    first_octet = c;
+                    first_part = part;
+                    first_got = rc;
+                }
+                mismatches++;
+            }
+        }
+    }
+    if (cases == 99 && mismatches == 0) PASS();
+    else {
+        FAIL("a control octet in a chunk-size line reached decoding");
+        printf("    first mismatch: part=%s octet=%02x expected=%d got=%d "
+               "(mismatches=%zu cases=%zu)\n",
+               part_names[first_part], first_octet,
+               REQ_BAD_TRANSFER_ENCODING, first_got, mismatches, cases);
+    }
+}
+
+static void t_chunk_extension_grammar_boundaries(void) {
+    static const char *valid_lines[] = {
+        "2;ignored=yes",
+        "2;x",
+        "2; x = \"a\tb\"",
+        "2;x=\"a\\z\"",
+        "2 \t;x;y=z"
+    };
+    static const char *invalid_lines[] = {
+        "2;",
+        "2;=x",
+        "2;x=",
+        "2;x=\"unterminated",
+        "2;x=y z",
+        "2;x "
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("chunk extensions: RFC-valid forms ignored, malformed forms rejected");
+    for (i = 0; i < sizeof(valid_lines) / sizeof(valid_lines[0]); i++) {
+        unsigned char wire[512];
+        char buf[512];
+        size_t len = 0;
+        size_t header_len = 0;
+        int rc;
+
+        if (!ctl_build_chunked_wire(wire, sizeof(wire),
+                                    (const unsigned char *)valid_lines[i],
+                                    strlen(valid_lines[i]), &len, &header_len)) {
+            ok = 0;
+            break;
+        }
+        rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+        if (rc != (int)(header_len + 2) ||
+            memcmp(buf + header_len, "{}", 2) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    if (!ok) {
+        FAIL("a valid unrecognized chunk extension was not ignored");
+        return;
+    }
+    for (i = 0; i < sizeof(invalid_lines) / sizeof(invalid_lines[0]); i++) {
+        unsigned char wire[512];
+        char buf[512];
+        size_t len = 0;
+        size_t header_len = 0;
+
+        if (!ctl_build_chunked_wire(wire, sizeof(wire),
+                                    (const unsigned char *)invalid_lines[i],
+                                    strlen(invalid_lines[i]), &len, &header_len) ||
+            read_wire_request((const char *)wire, len, buf, sizeof(buf)) != REQ_BAD_TRANSFER_ENCODING) {
+            ok = 0;
+            break;
+        }
+    }
+    if (ok) PASS();
+    else FAIL("a malformed chunk extension was silently ignored");
+}
+
+static void t_control_body_framing_is_octet_exact(void) {
+    static const char cl_head[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Content-Length: 1\r\n"
+        "\r\n";
+    static const char te_head[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n";
+    static const char *encoding_names[] = { "content-length", "chunked" };
+    size_t cases = 0;
+    size_t mismatches = 0;
+    unsigned int first_octet = 0;
+    int first_encoding = 0;
+    int first_got = 0;
+    int harness_error = 0;
+    unsigned int c;
+
+    TEST("control matrix: message-body octets keep exact framing length");
+    for (c = 0; c <= 0x7f; c++) {
+        unsigned char body[1];
+        unsigned char cl_wire[512];
+        unsigned char te_wire[512];
+        char buf[512];
+        size_t len;
+        size_t header_len;
+        int encoding;
+
+        if (c > 0x1f && c != 0x7f) continue;
+        body[0] = (unsigned char)c;
+
+        for (encoding = 0; encoding < 2; encoding++) {
+            unsigned char *wire = encoding == 0 ? cl_wire : te_wire;
+            size_t cap = encoding == 0 ? sizeof(cl_wire) : sizeof(te_wire);
+            int rc;
+
+            len = 0;
+            if (!seg_append_mem(wire, cap, &len,
+                                encoding == 0 ? cl_head : te_head,
+                                encoding == 0 ? sizeof(cl_head) - 1 : sizeof(te_head) - 1)) {
+                harness_error = 1;
+                break;
+            }
+            header_len = len;
+            if (encoding == 1 &&
+                !seg_append_mem(wire, cap, &len, "1\r\n", 3)) {
+                harness_error = 1;
+                break;
+            }
+            if (!seg_append_mem(wire, cap, &len, body, sizeof(body))) {
+                harness_error = 1;
+                break;
+            }
+            if (encoding == 1 &&
+                !seg_append_mem(wire, cap, &len, "\r\n0\r\n\r\n", 7)) {
+                harness_error = 1;
+                break;
+            }
+
+            rc = read_wire_request((const char *)wire, len, buf, sizeof(buf));
+            cases++;
+            if (rc != (int)(header_len + 1) || buf[header_len] != (char)c) {
+                if (mismatches == 0) {
+                    first_octet = c;
+                    first_encoding = encoding;
+                    first_got = rc;
+                }
+                mismatches++;
+            }
+        }
+        if (harness_error) break;
+    }
+    if (!harness_error && cases == 66 && mismatches == 0) PASS();
+    else {
+        FAIL("NUL/control octets changed the framed body length or bytes");
+        printf("    first mismatch: encoding=%s octet=%02x got=%d "
+               "(mismatches=%zu cases=%zu)\n",
+               encoding_names[first_encoding], first_octet, first_got,
+               mismatches, cases);
     }
 }
 
@@ -2374,6 +2710,10 @@ int main(void) {
     t_framing_head_precedence_matrix();
     t_framing_chunk_wire_matrix();
     t_read_segmentation_independence();
+    t_control_head_matrix();
+    t_control_chunk_size_matrix();
+    t_chunk_extension_grammar_boundaries();
+    t_control_body_framing_is_octet_exact();
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();

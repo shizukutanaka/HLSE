@@ -5,6 +5,35 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` no longer lets an embedded NUL hide the request-head
+  terminator.** The reader searched for CRLFCRLF with `strstr`, so a NUL in
+  the request line or a header field made a complete wire image look like an
+  unfinished header block; the grammar validators never ran and the response
+  was the position-independent "incomplete request headers" class instead of
+  the existing malformed-request-line or malformed-header-field class. The
+  header terminator search is now explicitly length-bounded rather than a C
+  string scan. NUL and other invalid control octets reach the validators,
+  while RFC-permitted whitespace remains unchanged (including HTAB in field
+  content and the request-line whitespace leniency already covered by the
+  suite). +1 server unit case (165 position×octet measurements plus
+  segmentation coverage) and +2 server integration cases.
+- **`hlse-server` now parses chunk-extension structure before ignoring
+  extensions.** HTTP requires unrecognized chunk extensions to be ignored,
+  but the chunk-size parser ignored every byte after the first semicolon
+  without establishing where the extension grammar ended. NUL, the C0
+  controls other than CR/LF, and DEL in extension names or values therefore
+  reached decoding as undiagnosed octets, and empty or unterminated extension
+  forms disappeared into the same unvalidated byte range. Extension names and
+  token/quoted-string values are now parsed with explicit lengths; malformed
+  extensions receive the existing invalid-`Transfer-Encoding` rejection while
+  valid unrecognized extensions, including BWS and quoted HTAB forms, remain
+  ignored as before. A chunk size already over the server cap retains its
+  existing 413 precedence even when the ignored extension text is also
+  malformed. Message-body octets remain opaque and are regression-
+  pinned to keep exact length and content under both `Content-Length` and
+  chunked framing. +3 server unit cases (99 chunk-size-line measurements, 66
+  body-octet measurements, and grammar boundary cases) and +4 server
+  integration cases.
 - **`hlse-server` accept-loop rejections now survive unread client input
   without delaying later accepts.** The per-IP 429 and concurrency-cap 503
   responses are written before the request is read; closing immediately

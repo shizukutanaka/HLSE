@@ -163,6 +163,18 @@ elif mode == 'te-chunked':
 elif mode == 'te-split-trailer':
     lines = [b'tRaNsFeR-eNcOdInG:  cHuNkEd \t\r\n']
     payload = split_chunked
+elif mode in ('te-ext-nul', 'te-ext-ctl', 'te-ext-del', 'te-ext-quoted-tab'):
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    size_hex = hex(len(body))[2:].encode('ascii')
+    if mode == 'te-ext-nul':
+        size_line = size_hex + b';x=a\x00b'
+    elif mode == 'te-ext-ctl':
+        size_line = size_hex + b';x=a\x01b'
+    elif mode == 'te-ext-del':
+        size_line = size_hex + b';x=a\x7fb'
+    else:
+        size_line = size_hex + b';x="a\tb"'
+    payload = size_line + b'\r\n' + body + b'\r\n0\r\n\r\n'
 elif mode == 'te-cl-precedence':
     lines = [b'Transfer-Encoding: chunked\r\n', b'Content-Length: 65537\r\n']
     payload = chunked
@@ -364,6 +376,8 @@ elif mode == 'rl-extra-token':
     wire = wire_for(b'GET /api/v1/health junk HTTP/1.1')
 elif mode == 'rl-bare-lf':
     wire = wire_for(b'GET\n/api/v1/health\nHTTP/1.1')
+elif mode == 'rl-nul-target':
+    wire = wire_for(b'GET /api/v1/he\x00alth HTTP/1.1')
 elif mode == 'rl-long-target':
     wire = wire_for(b'GET /' + b'a' * 1100 + b' HTTP/1.1')
 elif mode == 'hf-ws-before-colon':
@@ -372,6 +386,8 @@ elif mode == 'hf-no-colon':
     wire = wire_for(b'GET /api/v1/health HTTP/1.1', b'Garbage\r\n')
 elif mode == 'hf-bare-lf-value':
     wire = wire_for(b'GET /api/v1/health HTTP/1.1', b'X-Foo: a\nb\r\n')
+elif mode == 'hf-nul-value':
+    wire = wire_for(b'GET /api/v1/health HTTP/1.1', b'X-Foo: a\x00b\r\n')
 elif mode == 'hf-obsfold-te-param':
     chunk = hex(len(body))[2:].encode('ascii') + b'\r\n' + body + b'\r\n0\r\n\r\n'
     wire = wire_for(b'POST /api/v1/scan/url HTTP/1.1',
@@ -718,6 +734,8 @@ check "request-line whitespace inside target rejected" \
   "$(raw_grammar rl-extra-token)" '400 {"error":"malformed request line"}'
 check "request-line bare LF separators rejected" \
   "$(raw_grammar rl-bare-lf)" '400 {"error":"malformed request line"}'
+check "request-line NUL reaches malformed-line classification" \
+  "$(raw_grammar rl-nul-target)" '400 {"error":"malformed request line"}'
 check "request-line overlong target rejected" \
   "$(raw_grammar rl-long-target)" '414 {"error":"request target exceeds limit"}'
 check "header whitespace before colon rejected" \
@@ -726,6 +744,8 @@ check "header line without colon rejected" \
   "$(raw_grammar hf-no-colon)" '400 {"error":"malformed header field"}'
 check "header bare LF in value rejected" \
   "$(raw_grammar hf-bare-lf-value)" '400 {"error":"malformed header field"}'
+check "header NUL reaches malformed-field classification" \
+  "$(raw_grammar hf-nul-value)" '400 {"error":"malformed header field"}'
 check "obs-folded transfer-encoding parameter rejected" \
   "$(raw_grammar hf-obsfold-te-param)" '400 {"error":"malformed header field"}'
 check "bare LF cannot hide content-length framing" \
@@ -812,6 +832,14 @@ check "transfer-encoding chunked decodes to JSON" \
   "$(raw_post te-chunked)" '200 {"kind":"url"'
 check "transfer-encoding split chunks/trailer decode" \
   "$(raw_post te-split-trailer)" '200 {"kind":"url"'
+check "chunk extension NUL rejected" \
+  "$(raw_post te-ext-nul)" '400 {"error":"invalid Transfer-Encoding"}'
+check "chunk extension C0 control rejected" \
+  "$(raw_post te-ext-ctl)" '400 {"error":"invalid Transfer-Encoding"}'
+check "chunk extension DEL rejected" \
+  "$(raw_post te-ext-del)" '400 {"error":"invalid Transfer-Encoding"}'
+check "chunk extension quoted HTAB remains valid" \
+  "$(raw_post te-ext-quoted-tab)" '200 {"kind":"url"'
 check "transfer-encoding overrides content-length" \
   "$(raw_post te-cl-precedence)" '200 {"kind":"url"'
 check "raw bytes do not satisfy chunked transfer-encoding" \
