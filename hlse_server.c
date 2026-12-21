@@ -102,12 +102,14 @@
 #define BACKLOG            128
 #define MAX_CONCURRENT      64   /* bounded thread-per-connection cap */
 
-/* Early rejections can leave part of the one allowed request unread. Before
- * the final close, discard at most one maximum-size request, for at most a
- * short bounded interval: enough for bytes already in flight on the local
- * socket, never an open-ended wait for a client that keeps streaming. */
-#define ERROR_DRAIN_QUIET_MS    50
-#define ERROR_DRAIN_TOTAL_MS   250
+/* A connection can close with bytes outside the one allowed request still
+ * unread: early rejections can precede the rest of their request, and even a
+ * successful one-request connection can be followed by trailing or pipelined
+ * bytes. Before the final close, discard at most one maximum-size request, for
+ * at most a short bounded interval: enough for bytes already in flight on the
+ * local socket, never an open-ended wait for a client that keeps streaming. */
+#define CLOSE_DRAIN_QUIET_MS    50
+#define CLOSE_DRAIN_TOTAL_MS   250
 #define REJECT_CLOSE_QUEUE     128   /* bounded close-time handoff queue */
 
 /* Overridden at install time (see Makefile `install` target) to bake in the
@@ -216,6 +218,7 @@ typedef struct {
     int  fd;
     int  suppress_body;   /* set for HEAD: emit headers, no body */
     int  status;          /* status of the most recent response (access log) */
+    int  close_prepared;  /* write-side shutdown and input drain already done */
     char method[8];
     char path[1024];
 } ConnCtx;
@@ -367,11 +370,11 @@ monotonic_ms(void) {
     return (long long)ts.tv_sec * 1000LL + (long long)ts.tv_nsec / 1000000LL;
 }
 
-/* Discard unread client input after an early rejection, returning the byte
+/* Discard unread client input before the final close, returning the byte
  * count. The byte ceiling is the largest request this server accepts; the
  * quiet deadline catches up with bytes already in flight, while the total
  * deadline keeps a dribbling or non-stop sender from occupying a connection
- * thread. This is only a close-time hygiene pass: the rejection has already
+ * thread. This is only a close-time hygiene pass: the response has already
  * been written, and the write side is half-closed first so the client sees
  * the response boundary before this wait begins. */
 static size_t
@@ -417,6 +420,22 @@ drain_unread_input(int fd, size_t max_bytes, int quiet_ms, int total_ms) {
     return drained;
 }
 
+/* Prepare a responded connection for an orderly final close, exactly once.
+ * The server deliberately handles one request per connection: bytes after
+ * that message are never re-read as another request, but merely closing while
+ * they remain unread can turn into a reset that makes the already-written
+ * response unusable to a client reading through end-of-file. Half-close the
+ * write side first so the response boundary is visible, then discard only the
+ * bounded remainder. This is close-time hygiene, not a second request-read. */
+static void
+prepare_connection_close(ConnCtx *cx) {
+    if (cx->close_prepared) return;
+    cx->close_prepared = 1;
+    shutdown(cx->fd, SHUT_WR);
+    (void)drain_unread_input(cx->fd, MAX_REQUEST,
+                             CLOSE_DRAIN_QUIET_MS, CLOSE_DRAIN_TOTAL_MS);
+}
+
 /* Accept-loop rejections cannot drain in the accepting thread: even the
  * short bounded drain would delay every later accept while a client holds
  * its write side open. They are instead handed to one bounded cleanup
@@ -446,7 +465,7 @@ reject_close_worker(void *arg) {
         pthread_mutex_unlock(&g_reject_close_mutex);
 
         (void)drain_unread_input(fd, MAX_REQUEST,
-                                 ERROR_DRAIN_QUIET_MS, ERROR_DRAIN_TOTAL_MS);
+                                 CLOSE_DRAIN_QUIET_MS, CLOSE_DRAIN_TOTAL_MS);
         close(fd);
     }
     return NULL;
@@ -1669,19 +1688,15 @@ read_request(int fd, char *buf, size_t cap, RequestLine *request_line) {
     return (int)total;
 }
 
-/* Send a rejection produced before the request was necessarily consumed,
- * then remove the remaining input before the final close. Closing a socket
- * with unread input can turn into a reset that makes an otherwise complete
- * rejection unusable to the client. Draining is deliberately bounded in both
- * bytes and time; it is not a second request-read and never waits for a
- * client that keeps its write side open indefinitely. */
+/* Send a rejection produced before the request was necessarily consumed.
+ * The shared close preparation removes the remaining input before the final
+ * close; doing that only for rejections left the same reset race on successful
+ * responses followed by trailing or pipelined bytes. */
 static void
 send_early_error(ConnCtx *cx, int status, const char *status_text,
                  const char *message) {
     send_error(cx, status, status_text, message);
-    shutdown(cx->fd, SHUT_WR);
-    (void)drain_unread_input(cx->fd, MAX_REQUEST,
-                             ERROR_DRAIN_QUIET_MS, ERROR_DRAIN_TOTAL_MS);
+    prepare_connection_close(cx);
 }
 
 static void
@@ -1817,6 +1832,7 @@ connection_thread(void *arg) {
     setsockopt(cx.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     handle_connection(&cx);
+    prepare_connection_close(&cx);
     close(cx.fd);
     log_request(&cx);
 
