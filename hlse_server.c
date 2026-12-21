@@ -1591,6 +1591,8 @@ scan_content_length(const char *buf, size_t header_end, size_t *out) {
 
 /* Read one request (headers + the exact optional body) into buf. Returns
  * total bytes in the message, or negative on error/oversize/invalid framing.
+ * On a positive return, body_offset is the first octet after the header
+ * terminator, including when there is no body.
  * The header block is capped independently at MAX_HEADER bytes through its
  * terminating CRLFCRLF: without that separate ceiling the sum cap for header
  * plus body would let an unfinished or overlarge header occupy MAX_REQUEST
@@ -1610,13 +1612,15 @@ scan_content_length(const char *buf, size_t header_end, size_t *out) {
  * end-of-message: a nonempty partial header block is rejected explicitly,
  * while a zero-byte close still means no request was sent. */
 static int
-read_request(int fd, char *buf, size_t cap, RequestLine *request_line) {
+read_request(int fd, char *buf, size_t cap, RequestLine *request_line,
+             size_t *body_offset) {
     size_t total = 0;
     size_t header_end = 0;
     size_t content_length = 0;
     size_t header_limit = (size_t)MAX_HEADER;
     int have_headers = 0;
 
+    *body_offset = 0;
     while (total < cap - 1) {
         size_t want = cap - 1 - total;
         ssize_t n;
@@ -1653,6 +1657,7 @@ read_request(int fd, char *buf, size_t cap, RequestLine *request_line) {
             if (find_header_end(buf, total, &sep)) {
                 int te_status;
                 header_end = sep;
+                *body_offset = sep;
                 if (header_end > header_limit) return REQ_HEADER_TOO_LARGE;
                 have_headers = 1;
                 {
@@ -1720,11 +1725,12 @@ handle_connection(ConnCtx *cx) {
     char method[8];
     char path[1024];
     const char *body;
+    size_t body_offset = 0;
     int total;
 
     if (!buf) { return; }
 
-    total = read_request(cx->fd, buf, MAX_REQUEST + 1, &request_line);
+    total = read_request(cx->fd, buf, MAX_REQUEST + 1, &request_line, &body_offset);
     if (total == REQ_TOO_LARGE) { send_early_error(cx, 413, "Payload Too Large", "request body exceeds limit"); free(buf); return; }
     if (total == REQ_HEADER_TOO_LARGE) { send_early_error(cx, 431, "Request Header Fields Too Large", "request headers exceed limit"); free(buf); return; }
     if (total == REQ_BAD_CONTENT_LENGTH) { send_early_error(cx, 400, "Bad Request", "invalid Content-Length"); free(buf); return; }
@@ -1750,8 +1756,7 @@ handle_connection(ConnCtx *cx) {
     snprintf(cx->method, sizeof(cx->method), "%s", method);
     snprintf(cx->path, sizeof(cx->path), "%s", path);
 
-    body = strstr(buf, "\r\n\r\n");
-    body = body ? body + 4 : "";
+    body = buf + body_offset;
 
     /* -- GET / HEAD routes (HEAD emits headers only) -- */
     cx->suppress_body = (strcmp(method, "HEAD") == 0);
