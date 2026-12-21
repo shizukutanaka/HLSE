@@ -267,6 +267,21 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
   address in the funding file.
 
 ### Changed
+- **`hlse-server` request dispatch now inherits the body start directly from
+  the request parser.** The parser already located the header terminator with
+  an explicitly length-bounded octet scan, but `handle_connection` then found
+  the same boundary again with `strstr`. Raw-wire measurement across 337
+  targeted and matrix-generated inputs (Content-Length, chunked, binary body
+  octets, leading blank lines, early empty lines, CR/LF delimiter sequences,
+  terminator replacement, and control-octet insertion by head position) found
+  no accepted request in which the two positions differed; the only latent
+  divergence was the C-string cutoff caused by a NUL before the terminator,
+  and every such request was already rejected before dispatch. The internal
+  reader now returns the body offset it has already established, removing the
+  dependency on the head remaining NUL-free rather than changing any wire
+  acceptance or response meaning. +1 server unit case covering binary
+  Content-Length, binary chunked, leading-blank-line, and early-empty-line
+  shapes.
 - **The CLI moved out of the engine file.** `hlse_core.c` was 9,510 lines, half
   of it inside an `#ifndef HLSE_CORE_AS_LIB` block. That block is now
   `hlse_cli.c` (`main()`, the twelve `cmd_*` handlers, SARIF/baseline/`--fail-on`

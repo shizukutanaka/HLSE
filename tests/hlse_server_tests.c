@@ -285,7 +285,8 @@ static void t_escape_bound(void) {
  * server must distinguish EOF before Content-Length bytes from a complete
  * body, not treat whatever happened to arrive as the body. */
 static int
-read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
+read_wire_request_offset(const char *wire, size_t wire_len, char *buf,
+                         size_t cap, size_t *body_offset) {
     int sv[2];
     size_t off = 0;
     int rc;
@@ -298,10 +299,17 @@ read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
         off += (size_t)n;
     }
     shutdown(sv[0], SHUT_WR);
-    rc = read_request(sv[1], buf, cap, &request_line);
+    rc = read_request(sv[1], buf, cap, &request_line, body_offset);
     close(sv[0]);
     close(sv[1]);
     return rc;
+}
+
+static int
+read_wire_request(const char *wire, size_t wire_len, char *buf, size_t cap) {
+    size_t body_offset;
+
+    return read_wire_request_offset(wire, wire_len, buf, cap, &body_offset);
 }
 
 /* Build a GET wire image of exactly `target` bytes before the body (there is
@@ -1666,6 +1674,7 @@ read_bulk_wire_request(const unsigned char *wire, size_t wire_len,
     pthread_t writer;
     BulkWriterArgs args;
     int rc;
+    size_t body_offset;
 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -999;
     args.write_fd = sv[0];
@@ -1677,7 +1686,7 @@ read_bulk_wire_request(const unsigned char *wire, size_t wire_len,
         close(sv[1]);
         return -999;
     }
-    rc = read_request(sv[1], buf, cap, request_line);
+    rc = read_request(sv[1], buf, cap, request_line, &body_offset);
     close(sv[1]);
     pthread_join(writer, NULL);
     close(sv[0]);
@@ -1696,6 +1705,7 @@ read_segmented_wire_request(const unsigned char *wire, size_t wire_len,
                             size_t *read_calls, size_t *max_read) {
     int sv[2];
     int rc;
+    size_t body_offset;
 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -999;
     memset(&g_scripted_read, 0, sizeof(g_scripted_read));
@@ -1706,7 +1716,7 @@ read_segmented_wire_request(const unsigned char *wire, size_t wire_len,
     g_scripted_read.len = wire_len;
     g_scripted_read.cuts = cuts;
     g_scripted_read.cut_count = cut_count;
-    rc = read_request(sv[1], buf, cap, request_line);
+    rc = read_request(sv[1], buf, cap, request_line, &body_offset);
     *pump_failed = g_scripted_read.pump_failed || g_scripted_read.short_read;
     *read_calls = g_scripted_read.read_calls;
     *max_read = g_scripted_read.max_read;
@@ -1726,6 +1736,67 @@ seg_find_header_end(const unsigned char *wire, size_t len) {
             return i + 4;
     }
     return 0;
+}
+
+static void t_body_offset_is_parser_handoff(void) {
+    static const char cl_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Content-Length: 12\r\n"
+        "\r\n"
+        "\0pre\r\n\r\npost";
+    static const char te_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "c\r\n"
+        "\0pre\r\n\r\npost"
+        "\r\n0\r\n\r\n";
+    static const char leading_wire[] =
+        "\r\nGET /api/v1/health HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n";
+    static const char early_wire[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "\r\n"
+        "Content-Length: 12\r\n"
+        "\r\n"
+        "\0pre\r\n\r\npost";
+    const size_t binary_len = 12;
+    char buf[512];
+    size_t body_offset = 0;
+    size_t header_len;
+    int rc;
+    int ok = 1;
+
+    TEST("body offset: parser handoff exact for binary/chunked shapes");
+    header_len = seg_find_header_end((const unsigned char *)cl_wire, sizeof(cl_wire) - 1);
+    rc = read_wire_request_offset(cl_wire, sizeof(cl_wire) - 1, buf, sizeof(buf), &body_offset);
+    if (header_len == 0 || rc != (int)(header_len + binary_len) ||
+        body_offset != header_len ||
+        memcmp(buf + body_offset, "\0pre\r\n\r\npost", binary_len) != 0) ok = 0;
+
+    header_len = seg_find_header_end((const unsigned char *)te_wire, sizeof(te_wire) - 1);
+    rc = read_wire_request_offset(te_wire, sizeof(te_wire) - 1, buf, sizeof(buf), &body_offset);
+    if (header_len == 0 || rc != (int)(header_len + binary_len) ||
+        body_offset != header_len ||
+        memcmp(buf + body_offset, "\0pre\r\n\r\npost", binary_len) != 0) ok = 0;
+
+    header_len = seg_find_header_end((const unsigned char *)leading_wire, sizeof(leading_wire) - 1);
+    rc = read_wire_request_offset(leading_wire, sizeof(leading_wire) - 1, buf, sizeof(buf), &body_offset);
+    if (header_len != sizeof(leading_wire) - 1 || rc != (int)header_len ||
+        body_offset != header_len) ok = 0;
+
+    header_len = seg_find_header_end((const unsigned char *)early_wire, sizeof(early_wire) - 1);
+    rc = read_wire_request_offset(early_wire, sizeof(early_wire) - 1, buf, sizeof(buf), &body_offset);
+    if (header_len == 0 || header_len >= sizeof(early_wire) - 1 ||
+        rc != (int)header_len || body_offset != header_len ||
+        buf[body_offset] != '\0') ok = 0;
+
+    if (ok) PASS();
+    else FAIL("the parser-reported body start did not match the wire boundary");
 }
 
 static int
@@ -3528,6 +3599,7 @@ int main(void) {
     t_control_trailer_matrix();
     t_control_trailer_boundary_matrix();
     t_control_body_framing_is_octet_exact();
+    t_body_offset_is_parser_handoff();
     t_drain_consumes_until_peer_eof();
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();
