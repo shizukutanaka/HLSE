@@ -5,6 +5,19 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` no longer reports an unreadable dashboard asset as absent.**
+  Every `open(2)` failure in the fixed static-route allowlist took the same
+  404 "asset not found" path, so a permission-denied `index.html`, `app.js`,
+  or `style.css` was indistinguishable from a missing file even though the
+  server had evidence only of an access failure. Absence (`ENOENT`) keeps the
+  existing 404 response; other open failures now receive an explicit 500
+  "asset unreadable". The 4 MiB static cap, non-regular-file handling, and
+  successful response bodies are unchanged. Boundary measurement shows exact
+  cap and zero-length assets remain complete, one byte over cap remains an
+  explicit complete error, fatal or short asset reads are never served as
+  complete bodies, and failure responses close orderly even when pipelined
+  bytes follow. +2 server unit cases, +8 server integration cases, and a
+  repeatable measurement probe under `tests/staticcap_probe.py`.
 - **`hlse-server` successful responses now close cleanly when trailing or
   pipelined bytes follow the one accepted request.** One-request-per-connection
   semantics already kept those bytes out of the dispatched body, but TCP

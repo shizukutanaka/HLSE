@@ -682,7 +682,11 @@ serve_static(ConnCtx *cx, const char *path) {
     snprintf(fullpath, sizeof(fullpath), "%s/%s", g_webroot, fname);
     ffd = open(fullpath, O_RDONLY);
     if (ffd < 0) {
-        send_error(cx, 404, "Not Found", "asset not found (is --webroot correct?)");
+        if (errno == ENOENT) {
+            send_error(cx, 404, "Not Found", "asset not found (is --webroot correct?)");
+        } else {
+            send_error(cx, 500, "Internal Server Error", "asset unreadable");
+        }
         return 1;
     }
     if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
