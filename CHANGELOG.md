@@ -5,6 +5,16 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **HTTP server error documentation now matches the measured implementation.**
+  `docs/API.md` was missing the 414/431/500/501/505 response families and
+  compressed many distinct 400/404 conditions into one row, while
+  `hlse-server.1` had no HTTP error-response section at all. Both documents
+  now enumerate the current status/condition/body combinations, including
+  exact framing and static-asset failure messages, method/version boundaries,
+  rate/concurrency rejection bodies, and the fact that the 10-second socket
+  timeout closes without a 408 response. The rate-limit text now also says
+  what the accept loop actually counts: connections, not already-parsed
+  requests. Documentation-only; server behavior is unchanged.
 - **`hlse-server` no longer reports an unreadable dashboard asset as absent.**
   Every `open(2)` failure in the fixed static-route allowlist took the same
   404 "asset not found" path, so a permission-denied `index.html`, `app.js`,

@@ -95,27 +95,59 @@ stored server-side.
 
 ## Errors
 
-| Status | When |
-|--------|------|
-| `400 Bad Request` | Malformed request line, or missing/invalid JSON field. |
-| `404 Not Found` | Unknown route or asset. |
-| `405 Method Not Allowed` | Method other than GET/HEAD/POST. |
-| `413 Payload Too Large` | Request body exceeds 64 KiB. |
-| `429 Too Many Requests` | More than 300 requests from one source IP within 60s (`Retry-After: 60`). |
-| `503 Service Unavailable` | More than 64 simultaneous connections; retry shortly (`Retry-After: 1`). |
+This table records the current implementation's wire behavior. Error bodies
+are compact JSON objects with no whitespace; the exact body is shown in the
+last column. For `HEAD`, the status and `Content-Length` are the same but the
+body itself is suppressed. Every response ends the connection
+(`Connection: close`).
 
-Error bodies are `{ "error": "<message>" }`.
+| Status | Current condition | Exact error body |
+|--------|-------------------|------------------|
+| `400 Bad Request` | EOF after one or more request bytes but before the header-block terminator. | `{"error":"incomplete request headers"}` |
+| `400 Bad Request` | EOF before the declared body bytes in a request where `Content-Length` is the operative framing, or before the terminal chunk/trailer sequence of a chunked body. | `{"error":"incomplete request body"}` |
+| `400 Bad Request` | Malformed request line: not exactly method/target/version, invalid method or target octets, or a malformed HTTP-version token. | `{"error":"malformed request line"}` |
+| `400 Bad Request` | Malformed header-field grammar, including a missing colon, whitespace before the colon, obsolete folding/a leading-whitespace line, an invalid field-name character, or a disallowed control octet. Malformed chunked-trailer fields use this same response. | `{"error":"malformed header field"}` |
+| `400 Bad Request` | `Host` is absent on HTTP/1.1 or a later HTTP/1.x minor version, or any HTTP/1.x request carries duplicate or syntactically invalid `Host` fields. HTTP/1.0 may omit `Host`. | `{"error":"missing or invalid Host"}` |
+| `400 Bad Request` | When `Content-Length` is the operative framing (no supported single `chunked` `Transfer-Encoding` overrides it), the field is empty or non-decimal, or it is duplicated (even with identical values). | `{"error":"invalid Content-Length"}` |
+| `400 Bad Request` | Malformed or impossible `Transfer-Encoding` framing: a malformed coding list, chunked parameters, repeated or non-final `chunked`, no final `chunked`, any `Transfer-Encoding` in HTTP/1.0, malformed chunk-size/chunk-data framing, a chunk-size or trailer line over 1,023 bytes, or cumulative non-empty trailer lines over 8,192 bytes including their CRLF. | `{"error":"invalid Transfer-Encoding"}` |
+| `400 Bad Request` | `/api/v1/scan/url` body has no extractable string field named `url` (absent, unterminated, or containing an invalid escape). | `{"error":"missing or invalid 'url' field"}` |
+| `400 Bad Request` | `/api/v1/scan/text` or `/api/v1/scan/secrets` body has no extractable string field named `text`. | `{"error":"missing or invalid 'text' field"}` |
+| `400 Bad Request` | `/api/v1/scan/file` body has no extractable string field named `filename`. The current message says `missing` even when the field is present but malformed. | `{"error":"missing 'filename' field"}` |
+| `400 Bad Request` | `/api/v1/scan/file` body has an extractable `filename` but no extractable string field named `content`. The current message says `missing` even when the field is present but malformed. | `{"error":"missing 'content' field"}` |
+| `404 Not Found` | `GET`/`HEAD` target is not one of the two GET API routes or the fixed static routes. | `{"error":"no such resource"}` |
+| `404 Not Found` | `POST` target is not one of the four scan endpoints. | `{"error":"no such endpoint"}` |
+| `404 Not Found` | A fixed static-route asset is absent (`open` fails with `ENOENT`). | `{"error":"asset not found (is --webroot correct?)"}` |
+| `404 Not Found` | A fixed static-route asset cannot be represented as a regular file at most 4 MiB long: `fstat` fails, it is not a regular file, or it is over the cap. | `{"error":"asset unavailable"}` |
+| `405 Method Not Allowed` | The method is a valid token of at most 7 octets but is not exactly `GET`, `HEAD`, or `POST` (method matching is case-sensitive). | `{"error":"only GET, HEAD and POST are supported"}` |
+| `413 Payload Too Large` | When `Content-Length` is the operative framing (no supported single `chunked` `Transfer-Encoding` overrides it), its valid value is over 65,536 bytes; or the cumulative decoded chunked body exceeds 65,536 bytes. Exactly 65,536 bytes is accepted. | `{"error":"request body exceeds limit"}` |
+| `414 URI Too Long` | The request-target token is 1,024 octets or longer, including any query string. The maximum accepted length is 1,023 octets. | `{"error":"request target exceeds limit"}` |
+| `429 Too Many Requests` | A new connection arrives after 300 connections from the same source IP have already been counted in the current fixed 60-second rate-limit window. Includes `Retry-After: 60`. | `{"error":"rate limit exceeded, slow down"}` |
+| `431 Request Header Fields Too Large` | The request line plus header fields through the terminating CRLFCRLF exceed 8,192 bytes. Exactly 8,192 bytes is accepted; an unterminated stream is rejected as soon as it crosses the cap. | `{"error":"request headers exceed limit"}` |
+| `500 Internal Server Error` | Opening a fixed static-route asset fails for a reason other than `ENOENT` (for example, permission denial). | `{"error":"asset unreadable"}` |
+| `500 Internal Server Error` | Memory for a fixed static-route asset's contents cannot be allocated. | `{"error":"oom"}` |
+| `500 Internal Server Error` | Reading a fixed static-route asset fails or returns fewer bytes than its measured size. | `{"error":"read"}` |
+| `501 Not Implemented` | A syntactically well-formed multi-coding `Transfer-Encoding` sequence ends in `chunked` but also contains an unsupported coding such as `gzip` (only a single `chunked` coding is implemented). | `{"error":"unsupported Transfer-Encoding"}` |
+| `501 Not Implemented` | The syntactically valid method token is 8 octets or longer. | `{"error":"method not implemented"}` |
+| `503 Service Unavailable` | 64 connections are already active when another connection is accepted. Includes `Retry-After: 1`. | `{"error":"server busy, try again shortly"}` |
+| `505 HTTP Version Not Supported` | The HTTP-version token is syntactically valid but names a major version other than 1 (for example `HTTP/2.0`). Malformed version tokens are instead the malformed-request-line `400` above. | `{"error":"unsupported HTTP version"}` |
+
+There is no `408 Request Timeout` response in the current implementation. A
+zero-byte EOF is treated as no request, and a socket read failure while
+reading the request — including the 10-second receive timeout — closes the
+connection without a response. Failure to allocate the fixed per-connection
+request buffer is likewise silent.
 
 ## Rate limiting
 
-Each source IP is limited to `RATE_LIMIT_MAX` requests (default 300) per
-`RATE_LIMIT_WINDOW_S` seconds (default 60) — a fixed-window counter in a small
-mutex-guarded table, checked in the accept loop before a thread is spawned or
-the detection engine runs. Exceeding it returns `429` with `Retry-After: 60`;
-the source IP is logged as `RATE-LIMIT <ip> -> 429`. This is a defense-in-depth
-limiter for a single runaway or abusive source, not a precise multi-tenant
-quota system — see `hlse_server.c` for the exact eviction behavior when many
-distinct IPs are active at once.
+Each source IP is limited to `RATE_LIMIT_MAX` counted connections (default
+300; normally one request each) per `RATE_LIMIT_WINDOW_S` seconds (default 60)
+— a fixed-window counter in a small mutex-guarded table, checked in the accept
+loop before the connection is read, a thread is spawned, or the detection
+engine runs. Exceeding it returns `429` with `Retry-After: 60`; the source IP
+is logged as `RATE-LIMIT <ip> -> 429`. This is a defense-in-depth limiter for
+a single runaway or abusive source, not a precise multi-tenant quota system —
+see `hlse_server.c` for the exact eviction behavior when many distinct IPs are
+active at once.
 
 ## Concurrency
 
@@ -137,7 +169,8 @@ context — there is no shared mutable state in the request path to race on.
   allowlist (`/`, `/app.js`, `/style.css`); the request path is never used to
   build a filesystem path.
 - **Bounded input.** Request bodies are capped at 64 KiB.
-- **Per-IP rate limiting.** 300 requests per 60s per source IP; see above.
+- **Per-IP rate limiting.** 300 counted connections per 60s per source IP;
+  see above.
 - **Single detection engine.** Verdicts come from `hlse_scan()` /
   `hlse_scan_secrets()` — identical to the CLI. Nothing is sent off-host.
 - The JSON request parser, output escaper, and rate limiter are unit-tested
