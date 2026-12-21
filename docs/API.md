@@ -117,13 +117,13 @@ body itself is suppressed. Every response ends the connection
 | `404 Not Found` | `GET`/`HEAD` target is not one of the two GET API routes or the fixed static routes. | `{"error":"no such resource"}` |
 | `404 Not Found` | `POST` target is not one of the four scan endpoints. | `{"error":"no such endpoint"}` |
 | `404 Not Found` | A fixed static-route asset is absent (`open` fails with `ENOENT`). | `{"error":"asset not found (is --webroot correct?)"}` |
-| `404 Not Found` | A fixed static-route asset cannot be represented as a regular file at most 4 MiB long: `fstat` fails, it is not a regular file, or it is over the cap. | `{"error":"asset unavailable"}` |
+| `404 Not Found` | An opened fixed static-route asset is not a regular file or is over the 4 MiB cap. | `{"error":"asset unavailable"}` |
 | `405 Method Not Allowed` | The method is a valid token of at most 7 octets but is not exactly `GET`, `HEAD`, or `POST` (method matching is case-sensitive). | `{"error":"only GET, HEAD and POST are supported"}` |
 | `413 Payload Too Large` | When `Content-Length` is the operative framing (no supported single `chunked` `Transfer-Encoding` overrides it), its valid value is over 65,536 bytes; or the cumulative decoded chunked body exceeds 65,536 bytes. Exactly 65,536 bytes is accepted. | `{"error":"request body exceeds limit"}` |
 | `414 URI Too Long` | The request-target token is 1,024 octets or longer, including any query string. The maximum accepted length is 1,023 octets. | `{"error":"request target exceeds limit"}` |
 | `429 Too Many Requests` | A new connection arrives after 300 connections from the same source IP have already been counted in the current fixed 60-second rate-limit window. Includes `Retry-After: 60`. | `{"error":"rate limit exceeded, slow down"}` |
 | `431 Request Header Fields Too Large` | The request line plus header fields through the terminating CRLFCRLF exceed 8,192 bytes. Exactly 8,192 bytes is accepted; an unterminated stream is rejected as soon as it crosses the cap. | `{"error":"request headers exceed limit"}` |
-| `500 Internal Server Error` | Opening a fixed static-route asset fails for a reason other than `ENOENT` (for example, permission denial). | `{"error":"asset unreadable"}` |
+| `500 Internal Server Error` | A fixed static-route asset path cannot be assembled in the server's bounded buffer because the webroot is too long, opening the assembled path fails for a reason other than `ENOENT` (for example, permission denial), or `fstat` on the opened asset fails. | `{"error":"asset unreadable"}` |
 | `500 Internal Server Error` | Memory for a fixed static-route asset's contents cannot be allocated. | `{"error":"oom"}` |
 | `500 Internal Server Error` | Reading a fixed static-route asset fails or returns fewer bytes than its measured size. | `{"error":"read"}` |
 | `501 Not Implemented` | A syntactically well-formed multi-coding `Transfer-Encoding` sequence ends in `chunked` but also contains an unsupported coding such as `gzip` (only a single `chunked` coding is implemented). | `{"error":"unsupported Transfer-Encoding"}` |

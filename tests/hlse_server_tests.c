@@ -48,17 +48,21 @@ typedef struct {
 
 static ScriptedRead g_scripted_read;
 
-/* Static-asset failure tests need deterministic control over the one file
- * read inside serve_static(). The fault is armed only around that direct call;
- * the open interposer merely records which descriptor the server received so
- * the read interposer can distinguish the asset from the response socketpair. */
+/* Static-asset failure tests need deterministic control over the one asset
+ * allocation, fstat, and read inside serve_static(). The fault is armed only
+ * around that direct call; the open interposer merely records which descriptor
+ * the server received so the fstat/read interposers can distinguish the asset
+ * from the response socketpair. */
 typedef struct {
     int armed;
     int fd;
+    int fstat_error;
+    int malloc_error;
     int fatal_error;
     int eof_after_short;
     size_t short_len;
     size_t reads;
+    size_t mallocs;
 } StaticReadFault;
 
 static StaticReadFault g_static_read_fault;
@@ -78,6 +82,16 @@ open(const char *path, int flags, ...) {
     if (g_static_read_fault.armed && fd >= 0 && g_static_read_fault.fd < 0)
         g_static_read_fault.fd = fd;
     return fd;
+}
+
+int
+fstat(int fd, struct stat *st) {
+    if (g_static_read_fault.armed && fd == g_static_read_fault.fd &&
+        g_static_read_fault.fstat_error) {
+        errno = EIO;
+        return -1;
+    }
+    return (int)syscall(SYS_fstat, fd, st);
 }
 
 #define SCRIPT_READ_CHUNK 512
@@ -153,7 +167,22 @@ read(int fd, void *buf, size_t count) {
     return n;
 }
 
+/* The server translation unit is included below, so a macro remap is enough
+ * to fault only its allocation sites without interposing malloc for the C
+ * library or the rest of this test binary. */
+static void *
+hlse_test_malloc(size_t size) {
+    if (g_static_read_fault.armed && g_static_read_fault.malloc_error) {
+        g_static_read_fault.mallocs++;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return malloc(size);
+}
+
+#define malloc hlse_test_malloc
 #include "../hlse_server.c"
+#undef malloc
 
 static int total = 0, passed = 0, failed = 0;
 #define TEST(n) do { total++; printf("  %-56s", n); fflush(stdout); } while(0)
@@ -3127,13 +3156,14 @@ static_response_frame_is_complete(const char *response, size_t len, int expected
     return len >= header_len && len - header_len == (size_t)declared;
 }
 
-/* Run serve_static() synchronously against a tiny fixture while the read
- * interposer applies one externally controlled filesystem fault. Return the
- * captured wire length and report whether the asset descriptor is closed after
- * serve_static() returns. */
+/* Run serve_static() synchronously against a tiny fixture while the fault
+ * interposers apply one externally controlled allocation or filesystem fault.
+ * Return the captured wire length and report whether the asset descriptor is
+ * closed after serve_static() returns. */
 static size_t
-serve_static_with_fault(int fatal_error, int eof_after_short, size_t short_len,
-                        char *response, size_t cap, int *asset_closed) {
+serve_static_with_fault(int fstat_error, int malloc_error, int fatal_error,
+                        int eof_after_short, size_t short_len, char *response,
+                        size_t cap, int *asset_closed) {
     char dir_template[] = "/tmp/hlse-static-test-XXXXXX";
     char path[512];
     const char *old_webroot = g_webroot;
@@ -3154,6 +3184,8 @@ serve_static_with_fault(int fatal_error, int eof_after_short, size_t short_len,
         memset(&g_static_read_fault, 0, sizeof(g_static_read_fault));
         g_static_read_fault.armed = 1;
         g_static_read_fault.fd = -1;
+        g_static_read_fault.fstat_error = fstat_error;
+        g_static_read_fault.malloc_error = malloc_error;
         g_static_read_fault.fatal_error = fatal_error;
         g_static_read_fault.eof_after_short = eof_after_short;
         g_static_read_fault.short_len = short_len;
@@ -3181,13 +3213,39 @@ serve_static_with_fault(int fatal_error, int eof_after_short, size_t short_len,
     return ok ? len : 0;
 }
 
+static void t_static_fstat_error_is_unreadable_not_unavailable(void) {
+    char response[1024];
+    int asset_closed = 0;
+    size_t len;
+
+    TEST("static asset: fstat error is an unreadable 500 and closes fd");
+    len = serve_static_with_fault(1, 0, 0, 0, 0, response, sizeof(response), &asset_closed);
+    if (len && asset_closed &&
+        static_response_frame_is_complete(response, len, 500) &&
+        strstr(response, "\r\n\r\n{\"error\":\"asset unreadable\"}")) PASS();
+    else FAIL("asset fstat failure was not reported as asset unreadable or the fd leaked");
+}
+
+static void t_static_malloc_error_is_oom_and_closes_fd(void) {
+    char response[1024];
+    int asset_closed = 0;
+    size_t len;
+
+    TEST("static asset: allocation failure is a complete oom 500 and closes fd");
+    len = serve_static_with_fault(0, 1, 0, 0, 0, response, sizeof(response), &asset_closed);
+    if (len && asset_closed && g_static_read_fault.mallocs == 1 &&
+        static_response_frame_is_complete(response, len, 500) &&
+        strstr(response, "\r\n\r\n{\"error\":\"oom\"}")) PASS();
+    else FAIL("asset allocation failure was not reported as oom or the fd leaked");
+}
+
 static void t_static_fatal_read_error_is_not_served(void) {
     char response[1024];
     int asset_closed = 0;
     size_t len;
 
     TEST("static asset: fatal read error becomes a complete 500 and closes fd");
-    len = serve_static_with_fault(1, 0, 0, response, sizeof(response), &asset_closed);
+    len = serve_static_with_fault(0, 0, 1, 0, 0, response, sizeof(response), &asset_closed);
     if (len && asset_closed &&
         static_response_frame_is_complete(response, len, 500)) PASS();
     else FAIL("fatal asset read was not reported as a complete 500 or the fd leaked");
@@ -3285,10 +3343,66 @@ static void t_static_short_read_is_not_served_as_full_asset(void) {
     size_t len;
 
     TEST("static asset: short read then EOF is not served as the full asset");
-    len = serve_static_with_fault(0, 1, 7, response, sizeof(response), &asset_closed);
+    len = serve_static_with_fault(0, 0, 0, 1, 7, response, sizeof(response), &asset_closed);
     if (len && asset_closed &&
         static_response_frame_is_complete(response, len, 500)) PASS();
     else FAIL("short asset read was not reported as a complete 500 or the fd leaked");
+}
+
+/* A webroot longer than serve_static()'s bounded assembly buffer would make
+ * the formatted asset path truncate before the filename. Slash padding is a
+ * real, resolvable spelling of the fixture directory, so without an assembly
+ * length check the truncated prefix opens that directory and the internally
+ * inaccessible asset is misreported as "unavailable". */
+static void t_static_overlong_webroot_is_unreadable_not_unavailable(void) {
+    char dir_template[] = "/tmp/hlse-static-trunc-XXXXXX";
+    char long_webroot[1200];
+    char path[512];
+    char response[1024];
+    const char *old_webroot = g_webroot;
+    int sv[2] = { -1, -1 };
+    ConnCtx cx;
+    size_t len = 0;
+    size_t base_len;
+    size_t target_len = 1100;
+    int invoked = 0;
+
+    TEST("static asset: overlong webroot is an unreadable 500, not unavailable");
+    response[0] = '\0';
+    if (!mkdtemp(dir_template)) {
+        FAIL("could not create static truncation fixture");
+        return;
+    }
+    base_len = strlen(dir_template);
+    if (write_static_fixture(dir_template, 64) && base_len < target_len &&
+        snprintf(path, sizeof(path), "%s/index.html", dir_template) < (int)sizeof(path) &&
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        memcpy(long_webroot, dir_template, base_len);
+        memset(long_webroot + base_len, '/', target_len - base_len);
+        long_webroot[target_len] = '\0';
+        memset(&cx, 0, sizeof(cx));
+        cx.fd = sv[1];
+        g_webroot = long_webroot;
+        invoked = serve_static(&cx, "/index.html");
+        g_webroot = old_webroot;
+        while (len + 1 < sizeof(response)) {
+            ssize_t n = recv(sv[0], response + len, sizeof(response) - len - 1,
+                             MSG_DONTWAIT);
+            if (n <= 0) break;
+            len += (size_t)n;
+        }
+        response[len] = '\0';
+    }
+    if (sv[0] >= 0) close(sv[0]);
+    if (sv[1] >= 0) close(sv[1]);
+    if (snprintf(path, sizeof(path), "%s/index.html", dir_template) < (int)sizeof(path))
+        unlink(path);
+    rmdir(dir_template);
+
+    if (invoked && len &&
+        static_response_frame_is_complete(response, len, 500) &&
+        strstr(response, "\r\n\r\n{\"error\":\"asset unreadable\"}")) PASS();
+    else FAIL("a truncated static asset path was not reported as asset unreadable");
 }
 
 static void t_prepare_close_consumes_unread_input(void) {
@@ -3418,9 +3532,12 @@ int main(void) {
     t_drain_byte_cap_is_hard();
     t_drain_open_writer_is_time_bounded();
     t_drain_continuous_input_hits_total_deadline();
+    t_static_fstat_error_is_unreadable_not_unavailable();
+    t_static_malloc_error_is_oom_and_closes_fd();
     t_static_fatal_read_error_is_not_served();
     t_static_read_error_connection_closes_after_complete_error();
     t_static_short_read_is_not_served_as_full_asset();
+    t_static_overlong_webroot_is_unreadable_not_unavailable();
     t_prepare_close_consumes_unread_input();
     t_rate_fresh_ip_allowed();
     t_rate_burst_within_limit();
