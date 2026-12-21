@@ -1060,6 +1060,52 @@ check "scan-file pipelined bytes close without reset" \
   "$endpoint_close_matrix" 'post-scan-file:split-fast:pipelined::open outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1'
 check "scan endpoint 400 trailing bytes close without reset" \
   "$endpoint_close_matrix" 'post-scan-badjson:split-fast:garbage1::open outcome=ok-complete status=400 responses=1 complete=1 count=3 rows=1'
+
+# Static-asset boundary and failure coverage uses a separate measurement probe
+# because it must replace index.html with exactly sized files, an unreadable
+# file, an absent file, and a directory. The probe verifies those filesystem
+# preconditions itself before sending the fixed wire images. The rows here are
+# fixed facts in the same way as the endpoint-close rows above.
+staticcap_probe_json="$(mktemp)"
+python3 "$(dirname "$0")/staticcap_probe.py" "$SERVER" "$WEBROOT" 3 \
+  'cap:normal:get:none:fin,over-cap:normal:get:none:fin,empty:normal:get:none:fin,below-cap:normal:head:none:fin,small:absent:get:none:fin,small:unreadable:get:none:fin,small:unreadable:get:pipelined:open,small:directory:get:none:fin' \
+  >"$staticcap_probe_json"
+staticcap_matrix="$(python3 - "$staticcap_probe_json" <<'STATICCAP_MATRIX_PY'
+import json
+import sys
+
+with open(sys.argv[1], 'rb') as f:
+    matrix = json.load(f)
+for mode in sorted(matrix):
+    rows = matrix[mode]
+    if len(rows) != 1:
+        print(mode + ' mixed rows=' + str(len(rows)))
+        continue
+    row = rows[0]
+    print('%s outcome=%s status=%d responses=%d complete=%d count=%d rows=1 cl=%d body_len=%d wire_body_len=%d' %
+          (mode, row['outcome'], row['status'], row['responses'],
+           1 if row['complete'] else 0, row['count'], row['content_length'],
+           row['body_len'], row['wire_body_len']))
+STATICCAP_MATRIX_PY
+)"
+rm -f "$staticcap_probe_json"
+
+check "static asset exactly at 4 MiB cap is complete" \
+  "$staticcap_matrix" 'cap:normal:get:none:fin outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1 cl=4194304 body_len=4194304 wire_body_len=4194304'
+check "static asset one byte over cap gets an explicit complete error" \
+  "$staticcap_matrix" 'over-cap:normal:get:none:fin outcome=ok-complete status=404 responses=1 complete=1 count=3 rows=1 cl=29 body_len=29 wire_body_len=29'
+check "empty static asset is a complete zero-length response" \
+  "$staticcap_matrix" 'empty:normal:get:none:fin outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1 cl=0 body_len=0 wire_body_len=0'
+check "HEAD just below cap emits only headers with the declared length" \
+  "$staticcap_matrix" 'below-cap:normal:head:none:fin outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1 cl=4194303 body_len=0 wire_body_len=0'
+check "absent static asset is distinguished as not found" \
+  "$staticcap_matrix" 'small:absent:get:none:fin outcome=ok-complete status=404 responses=1 complete=1 count=3 rows=1 cl=51 body_len=51 wire_body_len=51'
+check "unreadable static asset is not misreported as absent" \
+  "$staticcap_matrix" 'small:unreadable:get:none:fin outcome=ok-complete status=500 responses=1 complete=1 count=3 rows=1 cl=28 body_len=28 wire_body_len=28'
+check "unreadable static asset closes cleanly after pipelined bytes" \
+  "$staticcap_matrix" 'small:unreadable:get:pipelined:open outcome=ok-complete status=500 responses=1 complete=1 count=3 rows=1 cl=28 body_len=28 wire_body_len=28'
+check "directory in static asset path gets an explicit complete error" \
+  "$staticcap_matrix" 'small:directory:get:none:fin outcome=ok-complete status=404 responses=1 complete=1 count=3 rows=1 cl=29 body_len=29 wire_body_len=29'
 check "unsupported transfer-encoding rejected" \
   "$(raw_post te-unsupported)" '501 {"error":"unsupported Transfer-Encoding"}'
 check "non-final chunked transfer coding rejected" \
