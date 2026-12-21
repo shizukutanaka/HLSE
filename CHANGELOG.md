@@ -258,6 +258,19 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
   above the 65% gate.
 
 ### Added
+- **`hlse-server` response-close behavior now has cross-endpoint measurement and
+  regression coverage.** The new endpoint probe exercises GET/HEAD health and
+  version routes, small and deterministic 1 MiB static assets, GET/HEAD 404s,
+  a 405, and every POST scan family plus POST error routes against trailing
+  garbage and pipelined requests. Wire shapes cover coalesced, split-fast,
+  split-delay, split-head, response-visible, and post-response-control arrivals
+  with the client write side either half-closed or open; the harness records
+  response status, frame count, declared/visible body length, body hash,
+  completeness, EOF/reset, and send events rather than reducing the transport
+  race to a classifier guess. Nine live server-integration rows pin
+  representative HEAD, large-static, 404/405, and scan endpoint outcomes.
+  This is test coverage only; server runtime behavior is unchanged.
+  `tests/endpointclose_probe.py` and +9 server integration cases.
 - **`hlse-server` accept-loop cleanup-queue overflow behavior now has repeatable
   measurement coverage.** The fixed-size handoff queue is exercised beyond its
   boundary with externally created 429/503 preconditions, preloaded/late/trickled

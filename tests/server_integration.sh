@@ -1015,6 +1015,51 @@ check "chunked coalesced pipelined bytes remain one response" \
   "$(raw_after_message te-coalesced-pipelined)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
 check "chunked trailer trailing bytes do not reset a split response" \
   "$(raw_after_message te-trailer-split-garbage)" '200 responses=1 transport=eof complete=1 {"kind":"url","score":0,"severity":0,"action":"SAFE","reasons":[]}'
+
+# Cross-endpoint close coverage uses the measurement probe against its own
+# deterministic large-static webroot. The rows below are fixed facts (one
+# uniform outcome in three iterations), not thresholds inferred by the probe.
+endpoint_probe_json="$(mktemp)"
+python3 "$(dirname "$0")/endpointclose_probe.py" "$SERVER" "$WEBROOT" 3 \
+  'head-health:split-fast:garbage1::open,head-static-large:split-fast:garbage1::open,get-static-large:split-fast:pipelined::open,get-404:split-fast:garbage64::open,put-405:split-fast:pipelined::open,post-scan-text:split-head:pipelined:0.050:open,post-scan-secrets:split-fast:garbage1::open,post-scan-file:split-fast:pipelined::open,post-scan-badjson:split-fast:garbage1::open' \
+  >"$endpoint_probe_json"
+endpoint_close_matrix="$(python3 - "$endpoint_probe_json" <<'ENDPOINT_MATRIX_PY'
+import json
+import sys
+
+with open(sys.argv[1], 'rb') as f:
+    matrix = json.load(f)
+for mode in sorted(matrix):
+    rows = matrix[mode]
+    if len(rows) != 1:
+        print(mode + ' mixed rows=' + str(len(rows)))
+        continue
+    row = rows[0]
+    print('%s outcome=%s status=%d responses=%d complete=%d count=%d rows=1 body_len=%d' %
+          (mode, row['outcome'], row['status'], row['responses'],
+           1 if row['complete'] else 0, row['count'], row['body_len']))
+ENDPOINT_MATRIX_PY
+)"
+rm -f "$endpoint_probe_json"
+
+check "HEAD health trailing bytes close without reset or body" \
+  "$endpoint_close_matrix" 'head-health:split-fast:garbage1::open outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1 body_len=0'
+check "HEAD large static trailing bytes close without reset or body" \
+  "$endpoint_close_matrix" 'head-static-large:split-fast:garbage1::open outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1 body_len=0'
+check "large static pipelined bytes close as one complete response" \
+  "$endpoint_close_matrix" 'get-static-large:split-fast:pipelined::open outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1 body_len=1048576'
+check "GET 404 trailing bytes close without reset" \
+  "$endpoint_close_matrix" 'get-404:split-fast:garbage64::open outcome=ok-complete status=404 responses=1 complete=1 count=3 rows=1'
+check "405 pipelined bytes close without reset" \
+  "$endpoint_close_matrix" 'put-405:split-fast:pipelined::open outcome=ok-complete status=405 responses=1 complete=1 count=3 rows=1'
+check "scan-text pipelined bytes split across head and body close cleanly" \
+  "$endpoint_close_matrix" 'post-scan-text:split-head:pipelined:0.050:open outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1'
+check "scan-secrets trailing bytes close without reset" \
+  "$endpoint_close_matrix" 'post-scan-secrets:split-fast:garbage1::open outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1'
+check "scan-file pipelined bytes close without reset" \
+  "$endpoint_close_matrix" 'post-scan-file:split-fast:pipelined::open outcome=ok-complete status=200 responses=1 complete=1 count=3 rows=1'
+check "scan endpoint 400 trailing bytes close without reset" \
+  "$endpoint_close_matrix" 'post-scan-badjson:split-fast:garbage1::open outcome=ok-complete status=400 responses=1 complete=1 count=3 rows=1'
 check "unsupported transfer-encoding rejected" \
   "$(raw_post te-unsupported)" '501 {"error":"unsupported Transfer-Encoding"}'
 check "non-final chunked transfer coding rejected" \
