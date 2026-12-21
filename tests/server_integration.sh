@@ -201,11 +201,24 @@ elif mode == 'te-cap-boundary':
 elif mode == 'te-cap-over':
     lines = [b'Transfer-Encoding: chunked\r\n']
     payload = encode_chunks(exact_json_body(65537))
+elif mode == 'te10-chunked':
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    payload = chunked
+elif mode == 'te10-gzip-chunked':
+    lines = [b'Transfer-Encoding: gzip, chunked\r\n']
+    payload = chunked
+elif mode == 'te10-cl':
+    lines = [b'Transfer-Encoding: chunked\r\n', b'Content-Length: 28\r\n']
+    payload = chunked
+elif mode == 'te10-control-cl':
+    lines = [b'Content-Length: ' + length + b'\r\n']
 else:
     raise SystemExit('unknown raw_post mode')
 
-wire = (b'POST /api/v1/scan/url HTTP/1.1\r\n'
-        b'Host: 127.0.0.1\r\n' + b''.join(lines) +
+http10 = mode.startswith('te10-')
+wire = (b'POST /api/v1/scan/url ' +
+        (b'HTTP/1.0' if http10 else b'HTTP/1.1') + b'\r\n' +
+        (b'' if http10 else b'Host: 127.0.0.1\r\n') + b''.join(lines) +
         b'Connection: close\r\n\r\n' + payload)
 if mode in ('header-exact-cap', 'header-over-one', 'header-over-one-delayed-fin',
             'header-over-large-body'):
@@ -823,6 +836,14 @@ check "chunked body at exact cap accepted" \
   "$(raw_post te-cap-boundary)" '200 {"kind":"url"'
 check "chunked body one byte over cap rejected" \
   "$(raw_post te-cap-over)" '413 {"error":"request body exceeds limit"}'
+check "HTTP/1.0 content-length request remains valid" \
+  "$(raw_post te10-control-cl)" '200 {"kind":"url"'
+check "HTTP/1.0 chunked transfer-encoding rejected" \
+  "$(raw_post te10-chunked)" '400 {"error":"invalid Transfer-Encoding"}'
+check "HTTP/1.0 unsupported coding still faulty before 501" \
+  "$(raw_post te10-gzip-chunked)" '400 {"error":"invalid Transfer-Encoding"}'
+check "HTTP/1.0 transfer-encoding with content-length rejected" \
+  "$(raw_post te10-cl)" '400 {"error":"invalid Transfer-Encoding"}'
 check "rate-limit rejection survives unread input" \
   "$(raw_accept_rejection rate)" '429 {"error":"rate limit exceeded, slow down"}'
 check "capacity rejection survives unread input" \
