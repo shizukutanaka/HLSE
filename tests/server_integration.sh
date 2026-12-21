@@ -204,6 +204,27 @@ elif mode == 'te-cl-raw-exact':
     lines = [b'Transfer-Encoding: chunked\r\n',
              b'Content-Length: ' + str(len(raw_json)).encode('ascii') + b'\r\n']
     payload = raw_json
+elif mode == 'te-param-valid':
+    lines = [b'Transfer-Encoding: gzip; q=0.5, chunked\r\n']
+    payload = chunked
+elif mode == 'te-param-quoted-comma':
+    lines = [b'Transfer-Encoding: x-coding; q="a,b", chunked\r\n']
+    payload = chunked
+elif mode == 'te-param-spaces':
+    lines = [b'Transfer-Encoding: x-coding ; q = 0.5 , chunked\r\n']
+    payload = chunked
+elif mode == 'te-param-empty':
+    lines = [b'Transfer-Encoding: x-coding;, chunked\r\n']
+    payload = chunked
+elif mode == 'te-param-bare':
+    lines = [b'Transfer-Encoding: x-coding; q, chunked\r\n']
+    payload = chunked
+elif mode == 'te-param-unterminated':
+    lines = [b'Transfer-Encoding: x-coding; q="abc, chunked\r\n']
+    payload = chunked
+elif mode == 'te-param-unquoted-space':
+    lines = [b'Transfer-Encoding: x-coding; q=a b, chunked\r\n']
+    payload = chunked
 elif mode == 'te-multifield-unsupported':
     lines = [b'Transfer-Encoding: gzip\r\n', b'Transfer-Encoding: chunked\r\n']
     payload = chunked
@@ -999,6 +1020,20 @@ check "raw bytes do not satisfy chunked transfer-encoding" \
   "$(raw_post te-cl-raw-exact)" '400 {"error":"invalid Transfer-Encoding"}'
 check "repeated transfer-encoding fields combine in order" \
   "$(raw_post te-multifield-unsupported)" '501 {"error":"unsupported Transfer-Encoding"}'
+check "valid transfer-coding parameter remains unsupported" \
+  "$(raw_post te-param-valid)" '501 {"error":"unsupported Transfer-Encoding"}'
+check "quoted comma inside transfer-coding parameter is not a list split" \
+  "$(raw_post te-param-quoted-comma)" '501 {"error":"unsupported Transfer-Encoding"}'
+check "transfer-coding parameter BWS remains syntactically valid" \
+  "$(raw_post te-param-spaces)" '501 {"error":"unsupported Transfer-Encoding"}'
+check "empty transfer-coding parameter is malformed" \
+  "$(raw_post te-param-empty)" '400 {"error":"invalid Transfer-Encoding"}'
+check "bare transfer-coding parameter name is malformed" \
+  "$(raw_post te-param-bare)" '400 {"error":"invalid Transfer-Encoding"}'
+check "unterminated transfer-coding parameter quote is malformed" \
+  "$(raw_post te-param-unterminated)" '400 {"error":"invalid Transfer-Encoding"}'
+check "unquoted whitespace in transfer-coding parameter is malformed" \
+  "$(raw_post te-param-unquoted-space)" '400 {"error":"invalid Transfer-Encoding"}'
 check "transfer-encoding completes before connection EOF" \
   "$(raw_post te-live-chunked)" '200 {"kind":"url"'
 check "content-length trailing bytes do not reset a split response" \

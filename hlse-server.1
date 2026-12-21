@@ -173,7 +173,8 @@ identical values) is rejected:
 .IP \(bu 2
 Malformed or impossible
 .B Transfer-Encoding
-framing: a malformed coding list, chunked parameters, repeated or non-final
+framing: a malformed coding list or transfer-coding parameter, chunked
+parameters, repeated or non-final
 \fBchunked\fP, no final \fBchunked\fP, any
 .B Transfer-Encoding
 in HTTP/1.0, malformed chunk-size/chunk-data framing, a chunk-size or trailer
@@ -266,9 +267,10 @@ Reading the asset fails or returns fewer bytes than its measured size:
 Either a syntactically well-formed multi-coding
 .B Transfer-Encoding
 sequence ends in \fBchunked\fP but also contains an unsupported coding such as
-\fBgzip\fP (only a single \fBchunked\fP coding is implemented), or the
-syntactically valid method token is 8 octets or longer. The respective bodies
-are \fB{"error":"unsupported Transfer-Encoding"}\fP and
+\fBgzip\fP (syntactically valid parameters on that unsupported coding do not
+change this classification; only a single \fBchunked\fP coding is implemented),
+or the syntactically valid method token is 8 octets or longer. The respective
+bodies are \fB{"error":"unsupported Transfer-Encoding"}\fP and
 \fB{"error":"method not implemented"}\fP.
 .TP
 .B "503 Service Unavailable"

@@ -954,6 +954,67 @@ static void t_te_unsupported_codings_rejected(void) {
     else FAIL("an unsupported transfer coding was interpreted");
 }
 
+static int
+te_value_classification(const char *value) {
+    char wire[768];
+    char buf[512];
+    int nw = snprintf(wire, sizeof(wire),
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: %s\r\n"
+        "\r\n"
+        "0\r\n\r\n", value);
+
+    if (nw < 0 || (size_t)nw >= sizeof(wire)) return 0;
+    return read_wire_request(wire, (size_t)nw, buf, sizeof(buf));
+}
+
+static void t_te_parameter_syntax_classification(void) {
+    static const char *unsupported_values[] = {
+        "gzip; q=0.5, chunked",
+        "x-coding; q=\"\", chunked",
+        "x-coding; q=\"a,b\", chunked",
+        "x-coding; q=\"a" "\\" "\",b\", chunked",
+        "x-coding ; q = 0.5 , chunked",
+        "x-coding;\tq=\"a\tb\", chunked",
+        "x-coding; q=\"a\\zb\"; x=y, chunked",
+        "X-Coding; Q=0.5, Chunked"
+    };
+    static const char *malformed_values[] = {
+        "x-coding;, chunked",
+        "x-coding; q, chunked",
+        "x-coding; q=, chunked",
+        "x-coding; q==x, chunked",
+        "x-coding; q=a b, chunked",
+        "x-coding; q=a\tb, chunked",
+        "x-coding; q=\"abc, chunked",
+        "x-coding; q=\"abc\\, chunked",
+        "x-coding; q=\"a\"b, chunked",
+        "x-coding;;q=x, chunked",
+        "x-coding; q@=x, chunked"
+    };
+    int ok = 1;
+    size_t i;
+
+    TEST("transfer-encoding: parameter grammar controls 400/501 split");
+    for (i = 0; i < sizeof(unsupported_values) / sizeof(unsupported_values[0]); i++) {
+        if (te_value_classification(unsupported_values[i]) != REQ_UNSUPPORTED_TRANSFER_ENCODING) {
+            ok = 0;
+            break;
+        }
+    }
+    if (ok) {
+        for (i = 0; i < sizeof(malformed_values) / sizeof(malformed_values[0]); i++) {
+            if (te_value_classification(malformed_values[i]) != REQ_BAD_TRANSFER_ENCODING) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    if (ok) PASS();
+    else FAIL("a transfer-coding parameter crossed the malformed/unsupported boundary");
+}
+
 static void t_te_invalid_codings_rejected(void) {
     static const char wire_nonfinal[] =
         "POST /api/v1/scan/url HTTP/1.1\r\n"
@@ -3511,6 +3572,7 @@ int main(void) {
     t_te_chunked_split_extensions_trailers();
     t_te_overrides_content_length();
     t_te_unsupported_codings_rejected();
+    t_te_parameter_syntax_classification();
     t_te_invalid_codings_rejected();
     t_te_bad_chunk_framing_rejected();
     t_te_malformed_trailer_rejected();
