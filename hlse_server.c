@@ -1393,8 +1393,11 @@ parse_chunk_size_line(const char *line, size_t len, size_t *out) {
         return 0;
     }
     if (line[pos] != ';') return -1;
-    if (!validate_chunk_ext(line, len, pos)) return -1;
+    /* An already over-cap size determines the rejection before extension
+     * metadata is examined. Preserving that precedence keeps doubly invalid
+     * input on the existing 413 path; no extension byte is accepted either way. */
     if (too_large) return 1;
+    if (!validate_chunk_ext(line, len, pos)) return -1;
     *out = n;
     return 0;
 }

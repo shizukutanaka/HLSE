@@ -1017,11 +1017,19 @@ static void t_te_chunk_cap(void) {
         "\r\n"
         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\r\n"
         "x";
+    static const char wire_bad_ext[] =
+        "POST /api/v1/scan/url HTTP/1.1\r\n"
+        "Host: x\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "10001;x \r\n"
+        "x";
     char buf[512];
 
     TEST("transfer-encoding: chunk over decoded body cap rejected");
     if (read_wire_request(wire, sizeof(wire) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE &&
-        read_wire_request(wire_huge, sizeof(wire_huge) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE) PASS();
+        read_wire_request(wire_huge, sizeof(wire_huge) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE &&
+        read_wire_request(wire_bad_ext, sizeof(wire_bad_ext) - 1, buf, sizeof(buf)) == REQ_TOO_LARGE) PASS();
     else FAIL("an over-cap chunk size was accepted");
 }
 

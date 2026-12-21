@@ -27,7 +27,9 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
   token/quoted-string values are now parsed with explicit lengths; malformed
   extensions receive the existing invalid-`Transfer-Encoding` rejection while
   valid unrecognized extensions, including BWS and quoted HTAB forms, remain
-  ignored as before. Message-body octets remain opaque and are regression-
+  ignored as before. A chunk size already over the server cap retains its
+  existing 413 precedence even when the ignored extension text is also
+  malformed. Message-body octets remain opaque and are regression-
   pinned to keep exact length and content under both `Content-Length` and
   chunked framing. +3 server unit cases (99 chunk-size-line measurements, 66
   body-octet measurements, and grammar boundary cases) and +4 server
