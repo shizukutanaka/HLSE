@@ -3200,10 +3200,11 @@ static void t_static_fatal_read_error_is_not_served(void) {
 static size_t
 serve_static_connection_with_fault(char *response, size_t cap, int *asset_closed,
                                    int *saw_eof) {
-    static const char wire[] =
+    static const char request_wire[] =
         "GET /index.html HTTP/1.1\r\n"
         "Host: x\r\n"
-        "\r\n"
+        "\r\n";
+    static const char pipelined_wire[] =
         "GET /api/v1/health HTTP/1.1\r\n"
         "Host: x\r\n"
         "\r\n";
@@ -3222,7 +3223,7 @@ serve_static_connection_with_fault(char *response, size_t cap, int *asset_closed
     if (write_static_fixture(dir_template, 64) &&
         snprintf(path, sizeof(path), "%s/index.html", dir_template) < (int)sizeof(path) &&
         socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
-        write_all(sv[0], wire, sizeof(wire) - 1);
+        write_all(sv[0], request_wire, sizeof(request_wire) - 1);
         memset(&cx, 0, sizeof(cx));
         cx.fd = sv[1];
         memset(&g_static_read_fault, 0, sizeof(g_static_read_fault));
@@ -3231,6 +3232,10 @@ serve_static_connection_with_fault(char *response, size_t cap, int *asset_closed
         g_static_read_fault.fatal_error = 1;
         g_webroot = dir_template;
         handle_connection(&cx);
+        /* The trailing request is offered only after request parsing returns,
+         * so it is deterministically unread socket input rather than bytes
+         * already consumed into the first request's userspace buffer. */
+        write_all(sv[0], pipelined_wire, sizeof(pipelined_wire) - 1);
         g_webroot = old_webroot;
         g_static_read_fault.armed = 0;
         asset_fd = g_static_read_fault.fd;
