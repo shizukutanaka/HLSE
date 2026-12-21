@@ -175,6 +175,27 @@ elif mode in ('te-ext-nul', 'te-ext-ctl', 'te-ext-del', 'te-ext-quoted-tab'):
     else:
         size_line = size_hex + b';x="a\tb"'
     payload = size_line + b'\r\n' + body + b'\r\n0\r\n\r\n'
+elif mode in ('te-trailer-nul-name', 'te-trailer-nul-value',
+              'te-trailer-ctl-value', 'te-trailer-del-value',
+              'te-trailer-tab-value', 'te-trailer-bare-lf',
+              'te-trailer-boundary-nul'):
+    lines = [b'Transfer-Encoding: chunked\r\n']
+    if mode == 'te-trailer-nul-name':
+        trailer = b'X-Ctr\x00ol: v\r\n\r\n'
+    elif mode == 'te-trailer-nul-value':
+        trailer = b'X-Control: va\x00l\r\n\r\n'
+    elif mode == 'te-trailer-ctl-value':
+        trailer = b'X-Control: va\x01l\r\n\r\n'
+    elif mode == 'te-trailer-del-value':
+        trailer = b'X-Control: va\x7fl\r\n\r\n'
+    elif mode == 'te-trailer-tab-value':
+        trailer = b'X-Control: va\tl\r\n\r\n'
+    elif mode == 'te-trailer-bare-lf':
+        trailer = b'X-Control: v\n\r\n'
+    else:
+        trailer = b'X-Control: v\r\n\r\x00\n'
+    payload = (hex(len(body))[2:].encode('ascii') + b'\r\n' + body +
+               b'\r\n0\r\n' + trailer)
 elif mode == 'te-cl-precedence':
     lines = [b'Transfer-Encoding: chunked\r\n', b'Content-Length: 65537\r\n']
     payload = chunked
@@ -858,6 +879,20 @@ check "malformed chunk framing rejected" \
   "$(raw_post te-bad-chunk)" '400 {"error":"invalid Transfer-Encoding"}'
 check "malformed chunked trailer field rejected" \
   "$(raw_post te-bad-trailer)" '400 {"error":"malformed header field"}'
+check "trailer field-name NUL rejected" \
+  "$(raw_post te-trailer-nul-name)" '400 {"error":"malformed header field"}'
+check "trailer field-value NUL rejected" \
+  "$(raw_post te-trailer-nul-value)" '400 {"error":"malformed header field"}'
+check "trailer field-value C0 control rejected" \
+  "$(raw_post te-trailer-ctl-value)" '400 {"error":"malformed header field"}'
+check "trailer field-value DEL rejected" \
+  "$(raw_post te-trailer-del-value)" '400 {"error":"malformed header field"}'
+check "trailer field-value HTAB remains valid" \
+  "$(raw_post te-trailer-tab-value)" '200 {"kind":"url"'
+check "trailer bare LF rejected as chunk framing" \
+  "$(raw_post te-trailer-bare-lf)" '400 {"error":"invalid Transfer-Encoding"}'
+check "trailer terminator NUL rejected as chunk framing" \
+  "$(raw_post te-trailer-boundary-nul)" '400 {"error":"invalid Transfer-Encoding"}'
 check "incomplete chunked body rejected" \
   "$(raw_post te-incomplete)" '400 {"error":"incomplete request body"}'
 check "chunked body at exact cap accepted" \
