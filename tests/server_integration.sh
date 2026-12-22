@@ -863,6 +863,14 @@ check "url spoof ISOLATE" \
   "$(curl -s -X POST $B/api/v1/scan/url -d '{"url":"https://paypal.com@evil.xyz/login"}')" '"action":"ISOLATE"'
 check "url clean SAFE" \
   "$(curl -s -X POST $B/api/v1/scan/url -d '{"url":"https://github.com"}')" '"action":"SAFE"'
+check "url nested benign cannot hide top-level spoof" \
+  "$(curl -s -X POST $B/api/v1/scan/url -d '{"outer":{"url":"https://github.com"},"url":"https://paypal.com@evil.xyz/login"}')" '"action":"ISOLATE"'
+check "url nested spoof cannot counterfeit top-level clean value" \
+  "$(curl -s -X POST $B/api/v1/scan/url -d '{"outer":{"url":"https://paypal.com@evil.xyz/login"},"url":"https://github.com"}')" '"action":"SAFE"'
+check "bare non-object scan body rejected" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/api/v1/scan/url -d '"url":"https://paypal.com@evil.xyz/login"')" '400'
+check "array scan body rejected" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/api/v1/scan/url -d '[{"url":"https://paypal.com@evil.xyz/login"}]')" '400'
 check "text scam detected" \
   "$(curl -s -X POST $B/api/v1/scan/text -d '{"text":"URGENT buy gift cards now"}')" '"kind":"text"'
 check "secrets found" \

@@ -252,6 +252,88 @@ static void t_json_key_substring(void) {
     else FAIL(out);
 }
 
+static void t_json_top_level_after_nested_benign(void) {
+    char out[256];
+    TEST("json: top-level key wins over nested benign value");
+    if (json_get_string("{\"outer\":{\"url\":\"https://github.com\"},\"url\":\"https://paypal.com@evil.xyz/login\"}",
+                        "url", out, sizeof(out))
+        && strcmp(out, "https://paypal.com@evil.xyz/login") == 0) PASS();
+    else FAIL(out);
+}
+
+static void t_json_top_level_after_nested_malicious(void) {
+    char out[256];
+    TEST("json: top-level benign key is not shadowed by nested value");
+    if (json_get_string("{\"outer\":{\"url\":\"https://paypal.com@evil.xyz/login\"},\"url\":\"https://github.com\"}",
+                        "url", out, sizeof(out))
+        && strcmp(out, "https://github.com") == 0) PASS();
+    else FAIL(out);
+}
+
+static void t_json_nonobject_bare_text_rejected(void) {
+    char out[256];
+    TEST("json: bare non-object body is rejected");
+    if (!json_get_string("\"url\":\"https://paypal.com@evil.xyz/login\"", "url", out, sizeof(out))) PASS();
+    else FAIL("a bare text fragment was accepted");
+}
+
+static void t_json_nonobject_array_rejected(void) {
+    char out[256];
+    TEST("json: array body is rejected");
+    if (!json_get_string("[{\"url\":\"https://paypal.com@evil.xyz/login\"}]", "url", out, sizeof(out))) PASS();
+    else FAIL("an array body was accepted");
+}
+
+static void t_json_nested_value_shapes_are_skipped(void) {
+    char out[256];
+    TEST("json: nested objects arrays and literals are skipped");
+    if (json_get_string("{\"note\":\"brace } escaped \\\" end\",\"num\":-12.5e+2,\"ok\":true,\"nil\":null,\"outer\":{\"url\":\"nested\"},\"arr\":[\"}\",{\"url\":\"nested\"}],\"url\":\"top\"}",
+                        "url", out, sizeof(out))
+        && strcmp(out, "top") == 0) PASS();
+    else FAIL(out);
+}
+
+static void t_json_malformed_scalar_fails_closed(void) {
+    char out[256];
+    int ok = 1;
+    static const char *bodies[] = {
+        "{\"bad\":tru,\"url\":\"top\"}",
+        "{\"bad\":01,\"url\":\"top\"}",
+        "{\"bad\":1e+,\"url\":\"top\"}"
+    };
+    size_t i;
+
+    TEST("json: malformed scalar values fail closed");
+    for (i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        if (json_get_string(bodies[i], "url", out, sizeof(out))) ok = 0;
+    }
+    if (ok) PASS();
+    else FAIL("a malformed scalar was skipped as a valid value");
+}
+
+static void t_json_leading_whitespace_before_object(void) {
+    char out[256];
+    TEST("json: leading whitespace before top-level object");
+    if (json_get_string(" \t\r\n{\"url\":\"yes\"}", "url", out, sizeof(out))
+        && strcmp(out, "yes") == 0) PASS();
+    else FAIL(out);
+}
+
+static void t_json_matching_nonstring_rejected_first_wins(void) {
+    char out[256];
+    TEST("json: first matching non-string value fails closed");
+    if (!json_get_string("{\"url\":123,\"url\":\"later\"}", "url", out, sizeof(out))) PASS();
+    else FAIL("a non-string first value was skipped");
+}
+
+static void t_json_duplicate_key_first_wins(void) {
+    char out[256];
+    TEST("json: duplicate top-level keys keep first value");
+    if (json_get_string("{\"url\":\"first\",\"url\":\"second\"}", "url", out, sizeof(out))
+        && strcmp(out, "first") == 0) PASS();
+    else FAIL(out);
+}
+
 static void t_json_truncation_safe(void) {
     char out[8];
     TEST("json: output truncation stays in bounds");
@@ -3613,6 +3695,15 @@ int main(void) {
     t_json_unterminated();
     t_json_bad_escape();
     t_json_key_substring();
+    t_json_top_level_after_nested_benign();
+    t_json_top_level_after_nested_malicious();
+    t_json_nonobject_bare_text_rejected();
+    t_json_nonobject_array_rejected();
+    t_json_nested_value_shapes_are_skipped();
+    t_json_malformed_scalar_fails_closed();
+    t_json_matching_nonstring_rejected_first_wins();
+    t_json_leading_whitespace_before_object();
+    t_json_duplicate_key_first_wins();
     t_json_truncation_safe();
     t_escape_output();
     t_escape_bound();

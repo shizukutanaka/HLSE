@@ -5,6 +5,21 @@ All notable changes to HLSE Core (C reference) follow [Keep a Changelog](https:/
 ## [Unreleased]
 
 ### Fixed
+- **`hlse-server` scan fields are now read only from the top-level JSON
+  object.** The minimal field extractor searched the whole request body for a
+  quoted key, so a nested member with the same name was whichever value the
+  scanner trusted when it appeared first: a benign nested `url` could hide a
+  malicious top-level one, and non-object bodies could still be scanned. The
+  extractor now requires an object at the top level and walks depth-one
+  members in order, skipping strings with correct escape boundaries, nested
+  objects/arrays, numbers, and literals. Nested duplicates no longer shadow or
+  counterfeit top-level fields; bare strings and arrays fail the existing 400
+  field-validation path. First-key-wins duplicate handling, string decoding,
+  truncation, invalid-escape failure, and trailing-body handling are
+  unchanged. +9 server unit cases covering both shadowing directions,
+  non-object bodies, nested value shapes, escaped string boundaries, malformed
+  scalars, leading whitespace, duplicate-key order, and a non-string first
+  match, plus +4 server integration wire cases.
 - **`hlse-server` now separates malformed transfer-coding parameters from
   unsupported transfer codings.** The `Transfer-Encoding` parser stopped at
   the first semicolon in a coding, so missing parameter names/values,
