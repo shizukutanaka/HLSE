@@ -257,32 +257,128 @@ json_escape_append(char *dst, size_t cap, size_t *len, const char *src) {
     }
 }
 
-/* Extract a string field named `key` from a flat JSON object into `out`.
- * Minimal but robust: finds "key", skips ':' and whitespace, then reads a
- * double-quoted string, decoding \" \\ \/ \n \r \t \b \f and \uXXXX (BMP,
- * emitted as UTF-8). Returns 1 on success, 0 if the field is absent/invalid.
- * This is deliberately tiny -- the only untrusted parser in the server, so it
- * is also exercised by unit tests. Pure function of its arguments: no shared
- * state, safe to call from any number of threads concurrently. */
-static int
-json_get_string(const char *json, const char *key, char *out, size_t outsz) {
-    char needle[64];
-    const char *p;
-    size_t w = 0;
+/* Extract a string field named `key` from the top level of a JSON object
+ * into `out`. The object member list is walked at depth one only: strings are
+ * skipped with their escapes intact, nested objects/arrays by bracket depth,
+ * and numbers/literals as scalar values. A matching member's string value is
+ * decoded as \" \\ \/ \n \r \t \b \f and \uXXXX (BMP, emitted as UTF-8).
+ * Returns 1 on success, 0 if the body is not an object, the field is absent,
+ * or the value is absent/invalid. This is deliberately tiny -- the only
+ * untrusted parser in the server, so it is also exercised by unit tests. Pure
+ * function of its arguments: no shared state, safe to call from any number of
+ * threads concurrently. */
+static const char *
+json_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
 
-    if (outsz == 0) return 0;
-    out[0] = '\0';
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    p = strstr(json, needle);
-    if (!p) return 0;
-    p += strlen(needle);
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if (*p != ':') return 0;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+/* Consume one JSON string token, returning its undecoded contents in
+ * [start,end). Escapes are not interpreted here; skipping the octet after a
+ * backslash is sufficient to keep escaped quotes inside the string. */
+static int
+json_scan_string_span(const char **pp, const char **start, const char **end) {
+    const char *p = *pp;
+
     if (*p != '"') return 0;
     p++;
+    *start = p;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') return 0;
+            p++;
+            continue;
+        }
+        if (*p == '"') {
+            *end = p;
+            *pp = p + 1;
+            return 1;
+        }
+        p++;
+    }
+    return 0;
+}
 
+/* Skip a member value without allocating or recursing. Object/array values
+ * are consumed by delimiter depth while honoring string boundaries; scalar
+ * values end at the next member/object delimiter. */
+static int
+json_skip_value(const char **pp) {
+    const char *p = json_skip_ws(*pp);
+
+    if (*p == '"') {
+        const char *start, *end;
+        if (!json_scan_string_span(&p, &start, &end)) return 0;
+        *pp = p;
+        return 1;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                const char *start, *end;
+                if (!json_scan_string_span(&p, &start, &end)) return 0;
+                continue;
+            }
+            if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                depth--;
+                if (depth == 0) {
+                    p++;
+                    *pp = p;
+                    return 1;
+                }
+                if (depth < 0) return 0;
+            }
+            p++;
+        }
+        return 0;
+    }
+    if (*p == '\0') return 0;
+    {
+        const char *q = p;
+
+        if (strncmp(p, "true", 4) == 0) q = p + 4;
+        else if (strncmp(p, "false", 5) == 0) q = p + 5;
+        else if (strncmp(p, "null", 4) == 0) q = p + 4;
+        else {
+            if (*q == '-') q++;
+            if (*q == '0') {
+                q++;
+            } else if (*q >= '1' && *q <= '9') {
+                while (*q >= '0' && *q <= '9') q++;
+            } else {
+                return 0;
+            }
+            if (*q == '.') {
+                q++;
+                if (*q < '0' || *q > '9') return 0;
+                while (*q >= '0' && *q <= '9') q++;
+            }
+            if (*q == 'e' || *q == 'E') {
+                q++;
+                if (*q == '+' || *q == '-') q++;
+                if (*q < '0' || *q > '9') return 0;
+                while (*q >= '0' && *q <= '9') q++;
+            }
+        }
+        q = json_skip_ws(q);
+        if (*q != ',' && *q != '}') return 0;
+        *pp = q;
+        return 1;
+    }
+}
+
+/* Decode the string token beginning at `p` using the extractor's established
+ * output semantics, including truncation to outsz rather than a size error. */
+static int
+json_decode_string(const char *p, char *out, size_t outsz) {
+    size_t w = 0;
+
+    if (*p != '"') return 0;
+    p++;
     while (*p && *p != '"') {
         unsigned char c = (unsigned char)*p;
         if (c == '\\') {
@@ -337,6 +433,42 @@ json_get_string(const char *json, const char *key, char *out, size_t outsz) {
     if (*p != '"') return 0;  /* unterminated string */
     out[w] = '\0';
     return 1;
+}
+
+static int
+json_get_string(const char *json, const char *key, char *out, size_t outsz) {
+    const char *p;
+    size_t keylen;
+
+    if (outsz == 0) return 0;
+    out[0] = '\0';
+    keylen = strlen(key);
+    p = json_skip_ws(json);
+    if (*p != '{') return 0;
+    p++;
+
+    for (;;) {
+        const char *kstart, *kend;
+        int match;
+
+        p = json_skip_ws(p);
+        if (*p == '}') return 0;  /* field absent */
+        if (!json_scan_string_span(&p, &kstart, &kend)) return 0;
+        match = ((size_t)(kend - kstart) == keylen
+                 && memcmp(kstart, key, keylen) == 0);
+        p = json_skip_ws(p);
+        if (*p != ':') return 0;
+        p++;
+        p = json_skip_ws(p);
+        if (match) return json_decode_string(p, out, outsz);
+        if (!json_skip_value(&p)) return 0;
+        p = json_skip_ws(p);
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        return 0;  /* field absent, or malformed object separator */
+    }
 }
 
 /* --------------------------- HTTP writing ---------------------------- */
